@@ -1,20 +1,61 @@
 # hyperliquid-copy-trading-bot
 
-A TypeScript copy trading bot for Hyperliquid perpetuals, powered by [`@siebly/hyperliquid-api`](https://www.npmjs.com/package/@siebly/hyperliquid-api), the leading community maintained open-source SDK for Hyperliquid.
+Copy trade any public Hyperliquid `0x...` wallet, whale address, leaderboard trader or public vault in real time with TypeScript. No leader API key or opt-in is required: Hyperliquid exposes every wallet's positions and live `userFills` WebSocket stream publicly, so any public on-chain address can be inspected and mirrored immediately.
 
-It inspects a leader wallet, follows the leader's `userFills` WebSocket feed, and mirrors each leader trade on a follower account with proportional sizing and risk guards. Mirror orders run in dry-run mode by default, so you can watch how the bot would trade before any order is sent. Add `--live` to place the mirror orders.
+Built on [`@siebly/hyperliquid-api`](https://www.npmjs.com/package/@siebly/hyperliquid-api), the leading community maintained open-source SDK for Hyperliquid ([Hyperliquid TypeScript SDK docs](https://docs.siebly.com/hyperliquid/)).
+
+Mirror orders run in dry-run mode by default so you can watch how single or multi-wallet mirroring behaves before submitting any order. Add `--live` when you are ready to trade.
+
+## Quick start (3 steps)
+
+### 1. Discover active public wallets or vaults
+
+```bash
+git clone https://github.com/harbourlark/hyperliquid-copy-trading-bot.git
+cd hyperliquid-copy-trading-bot
+npm install
+npm run build
+
+# Top Hyperliquid leaderboard wallets by weekly PnL
+node dist/cli.js leaders --window week --min-account-value 500000 --limit 5
+
+# Or top public vaults by monthly PnL
+node dist/cli.js leaders --source vaults --window month --min-account-value 500000 --limit 5
+```
+
+### 2. Inspect any public `0x...` wallet
+
+```bash
+node dist/cli.js inspect --leader 0x81d96d76e102f628fc2a4ce149ddab2c7ceef04d --fills 6
+```
+
+### 3. Mirror one or many public wallets (dry-run by default)
+
+```bash
+# Single public wallet
+node dist/cli.js mirror --leader 0x654086857e1fad6dcf05cf6695cce51ea3984268 --follower-equity 10000 --max-notional 250
+
+# Multiple public wallets in one process
+node dist/cli.js mirror --leaders 0x654086857e1fad6dcf05cf6695cce51ea3984268,0x3d21e3d9af7ca1d76305c9eb2fb510b7af920659 --sizing fixed --fixed-usd 100 --max-notional 250
+
+# Multi-wallet watchlist with per-wallet labels, sizing and coin filters
+node dist/cli.js mirror --config wallets.example.json --max-notional 250 --max-position 1000
+```
+
+Add `--live` (with `HYPERLIQUID_PRIVATE_KEY` and `HYPERLIQUID_ACCOUNT_ADDRESS`) to submit real IOC mirror orders.
 
 ## Features
 
-- **Leader inspection**: `inspect` shows a leader wallet's account equity, open perpetual positions and recent fills, as a table or as JSON.
-- **Live mirroring**: `mirror` subscribes to the leader's `userFills` feed with `WebsocketClient` and turns each leader trade into a follower order.
-- **Partial fills merged**: partial fills of the same leader order are merged into one mirror order.
+- **Copy any public on-chain address**: pass any Hyperliquid wallet, whale address, leaderboard trader or vault `0x...` address with no leader API key or opt-in.
+- **Built-in wallet discovery**: `leaders` queries Hyperliquid's public leaderboard and vaults feeds, filters by `--min-account-value`, sorts by PnL, ROI, volume or account value, and prints ready-to-run `inspect` and `mirror` commands.
+- **Multi-wallet mirroring**: watch a comma separated list with `--leaders` or a JSON watchlist with `--config wallets.json` (per-wallet labels, sizing and coin filters) on one `WebsocketClient` with shared global risk guards.
+- **Leader inspection**: `inspect` shows any public wallet's account equity, open perpetual positions and recent fills, as a table or as JSON.
+- **Partial fills merged**: partial fills of the same leader order are merged per wallet into one mirror order.
 - **Opens, closes and flips**: opening fills are mirrored proportionally. Closing fills close the same share of the follower position as the leader closed, as reduce-only orders. A fill that flips the leader position is split into a close and an open.
 - **Three sizing modes**: equity ratio (follower equity divided by leader equity), a multiplier of the leader fill size, or a fixed USD notional per opening order.
-- **Risk guards**: maximum notional per trade, maximum position notional per coin, maximum account leverage, coin allowlist or denylist, and the 10 USD minimum order value.
-- **Position sync**: `--sync` aligns the follower with the leader's current positions when mirroring starts.
-- **Replay**: `--replay <N>` runs the last N leader fills through the same mirroring logic in dry-run mode.
-- **Dry-run by default**: mirror orders are logged with their size, IOC limit price and notional. `--live` places IOC limit orders with `RestClient`.
+- **Global risk guards**: maximum notional per trade, maximum position notional per coin, maximum account leverage, coin allowlist or denylist, and the 10 USD minimum order value.
+- **Position sync and replay**: `--sync` aligns the follower with the combined target positions of all tracked leaders at start. `--replay <N>` runs the last N fills per wallet through the same mirroring logic in dry-run mode.
+- **Dry-run by default**: mirror orders are logged with each leader's tag, size, IOC limit price and notional. `--live` places IOC limit orders with `RestClient`.
 - **Follower status**: `status` shows the follower account's equity, positions and open orders.
 - **Mainnet and testnet**: add `--testnet` to any command.
 
@@ -22,36 +63,79 @@ It inspects a leader wallet, follows the leader's `userFills` WebSocket feed, an
 
 - Node.js 20 or newer
 
-## Installation
-
-```bash
-git clone https://github.com/harbourlark/hyperliquid-copy-trading-bot.git
-cd hyperliquid-copy-trading-bot
-npm install
-npm run build
-npm link   # optional, makes the "hl-copy" command available globally
-```
-
-Run commands with `node dist/cli.js` or, after `npm link`, with `hl-copy`.
+Run commands with `node dist/cli.js` or run `npm link` once to expose the `hl-copy` command globally.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and fill in the values you need. `inspect`, `status` and dry-run `mirror` need no private key.
+Copy `.env.example` to `.env` and fill in the values you need. `leaders`, `inspect`, `status` and dry-run `mirror` need no private key.
 
 | Variable | Used by | Description |
 | --- | --- | --- |
 | `HYPERLIQUID_PRIVATE_KEY` | `mirror --live` | Private key of a dedicated Hyperliquid API Wallet (Agent Wallet). |
 | `HYPERLIQUID_ACCOUNT_ADDRESS` | `mirror`, `status` | Public address of the main account the API wallet trades for. This is the follower account. |
 
+### Multi-wallet config (`wallets.json`)
+
+Pass `--config wallets.json` to monitor and mirror several public addresses in one process, each with its own label, sizing and coin filters. See [`wallets.example.json`](wallets.example.json):
+
+```json
+[
+  {
+    "address": "0x85ecf584f25db6f146718b86d493e33c5af72052",
+    "label": "top-whale",
+    "multiplier": 0.5,
+    "allow": ["BTC", "ETH", "SOL"]
+  },
+  {
+    "address": "0x010461c14e146ac35fe42271bdc1134ee31c703a",
+    "label": "hlp-vault",
+    "fixedUsd": 150,
+    "deny": ["DOGE", "kPEPE"]
+  }
+]
+```
+
+Each entry accepts `address` (required public `0x...` address) and optional `label`, `sizing` (`equity`, `multiplier` or `fixed`), `multiplier`, `fixedUsd`, `allow` and `deny`. Global CLI risk guards (`--max-notional`, `--max-position`, `--max-leverage`, `--slippage-bps`) apply across all tracked wallets.
+
 ## Commands
 
 ```text
+hl-copy leaders [--source leaderboard|vaults] [--window day|week|month|allTime]
+                [--sort pnl|roi|volume|account-value] [--min-account-value <USD>] [--limit <N>] [--json] [--testnet]
 hl-copy inspect --leader <0x...> [--fills <N>] [--json] [--testnet]
-hl-copy mirror  --leader <0x...> [--sizing equity|multiplier|fixed] [--multiplier <X>] [--fixed-usd <USD>]
+hl-copy mirror  (--leader <0x...> | --leaders <0x...,0x...> | --config <wallets.json>)
+                [--sizing equity|multiplier|fixed] [--multiplier <X>] [--fixed-usd <USD>]
                 [--follower <0x...>] [--follower-equity <USD>] [--max-notional <USD>] [--max-position <USD>]
                 [--max-leverage <X>] [--allow <COINS>] [--deny <COINS>] [--slippage-bps <BPS>] [--sync]
                 [--replay <N>] [--duration <SECONDS>] [--live] [--testnet]
 hl-copy status  [--address <0x...>] [--json] [--testnet]
+```
+
+### leaders
+
+```bash
+node dist/cli.js leaders --window day --sort volume --limit 5
+node dist/cli.js leaders --source vaults --window month --min-account-value 500000 --limit 5
+node dist/cli.js leaders --window week --sort roi --min-account-value 100000 --json
+```
+
+Example output:
+
+```text
+Top Hyperliquid leaderboard wallets (mainnet, window: day, sorted by: volume)
+
+#  Name  Public address                              Account value  PnL (USD)     ROI   Volume
+-  ----  ------------------------------------------  -------------  ---------  ------  -------
+1  -     0x7839e2f2c375dd2935193f2736167514efff9916         15.75M    101.30K  +0.68%  403.19M
+2  -     0x85ecf584f25db6f146718b86d493e33c5af72052         58.92M     59.93K  +0.12%  253.54M
+3  -     0x87f9cd15f5050a9283b8896300f7c8cf69ece2cf        101.96M      1.48M  +1.43%  249.80M
+4  -     0x399965e15d4e61ec3529cc98b7f7ebb93b733336         21.18M     45.96K  +0.21%  234.46M
+5  -     0xecb63caa47c7c4e77f60f1ce858cf28dc2b82b00         78.65M      1.59M  +2.93%  225.30M
+
+Next steps (any public 0x address works, no leader API key needed):
+  Inspect: hl-copy inspect --leader 0x7839e2f2c375dd2935193f2736167514efff9916
+  Mirror:  hl-copy mirror --leader 0x7839e2f2c375dd2935193f2736167514efff9916 --follower-equity 10000 --max-notional 250
+  Multi:   hl-copy mirror --leaders 0x7839e2f2c375dd2935193f2736167514efff9916,0x85ecf584f25db6f146718b86d493e33c5af72052 --follower-equity 10000 --max-notional 250
 ```
 
 ### inspect
@@ -83,40 +167,45 @@ Time                     Coin  Direction     Size     Price  Notional (USD)  Clo
 2026-12-20 08:14:23 UTC  BTC   Open Long  0.75068  46,624.0       34,999.70        0.00
 ```
 
-### mirror (dry-run on the live feed)
+### mirror (multi-wallet dry-run on live mainnet feeds)
 
 ```bash
-node dist/cli.js mirror --leader 0xYourLeaderAddress --follower-equity 50000 --max-notional 400
+node dist/cli.js mirror --config wallets.json --max-notional 250
 ```
 
-When no follower address is given, the dry-run starts from a flat follower and uses `--follower-equity` for equity sizing. Sizing defaults to the equity ratio when a follower address or `--follower-equity` is given, and to a multiplier of 1 otherwise.
-
-Example output from the live mainnet `userFills` feed:
+Example output from live mainnet `userFills` streams across two public wallets:
 
 ```text
-Watching leader fills on mainnet. Press Ctrl+C to stop.
+Leaders (2 public wallets on mainnet, from wallets.json)
+Follower none, simulated from a flat start
+Mode: dry-run
+Guards: max 250.00 USD per trade   IOC slippage 50 bps
 
-Subscribed to the leader userFills feed. Earlier fills in the snapshot are skipped.
+Tag       Public address                              Equity (USD)  Sizing            Coins                      Open pos
+--------  ------------------------------------------  ------------  ----------------  -------------------------  --------
+trader-a  0x654086857e1fad6dcf05cf6695cce51ea3984268     27,553.55  fixed 150.00 USD  allow BTC, ETH, SOL, HYPE         3
+trader-b  0x3d21e3d9af7ca1d76305c9eb2fb510b7af920659     34,066.32  fixed 100.00 USD  deny DOGE, kPEPE                 10
 
-[08:23:35.331] leader Open Long: buy 1.4545 ETH at 1,546.8 (2,249.82 USD)
-  [dry-run] mirror buy 0.1758 ETH IOC at 1,554.6 (271.93 USD). equity ratio 0.1209 x multiplier 1
-[08:23:55.546] leader Open Short: sell 54.23 VVV at 29.542 (1,602.06 USD)
-  [dry-run] mirror sell 6.55 VVV IOC at 29.394 (193.50 USD). equity ratio 0.1209 x multiplier 1
-[08:24:11.002] leader Close Short: buy 0.07 ZEC at 669.78 (46.88 USD)
-  skip close: follower holds no ZEC position to reduce
-[08:25:00.965] leader Close Short: buy 0.56 ZEC at 669.89 (375.14 USD) (2 partial fills merged)
-  skip close: follower holds no ZEC position to reduce
-[08:25:30.026] leader Open Long: buy 0.0131 ETH at 1,548.5 (20.29 USD)
-  skip open: order of 2.45 USD is below the 10 USD minimum order value
+Watching 2 public leader wallets on mainnet. Press Ctrl+C to stop.
+
+Subscribed to [trader-a] userFills feed (1/2). Earlier fills in the snapshot are skipped.
+Subscribed to [trader-b] userFills feed (2/2). Earlier fills in the snapshot are skipped.
+
+[09:23:03.949] [trader-a] Open Long: buy 0.6792 ETH at 1,548.7 (1,051.88 USD)
+  [trader-a] [dry-run] mirror buy 0.0968 ETH IOC at 1,556.5 (149.91 USD). fixed 150 USD
+[09:23:08.057] [trader-a] Close Short: buy 0.00248 BTC at 46,448.0 (115.19 USD)
+  [trader-a] skip close: follower holds no BTC position to reduce
 
 Stopping the mirror...
 
-Summary (dry-run): 11 leader perpetual fills, 2 mirror orders simulated, 9 skipped, 0 rejected.
-Follower positions at end: ETH 0.1758, VVV -6.55
+Summary (dry-run, 2 leader wallets): 3 leader perpetual fills, 1 mirror order simulated, 2 skipped, 0 rejected.
+  [trader-a] 3 fills, 1 mirrored, 2 skipped, 0 rejected
+  [trader-b] 0 fills, 0 mirrored, 0 skipped, 0 rejected
+Follower positions at end: ETH 0.0968
 Dry-run: no orders were submitted. Add --live to place mirror orders.
 ```
 
-The snapshot sent when the subscription starts lists earlier fills. The bot marks them as seen and mirrors only fills that arrive afterwards. Use `--sync` to align with the leader's current positions at start.
+The snapshot sent when each wallet subscription starts lists earlier fills. The bot marks them as seen and mirrors only fills that arrive afterwards. Use `--sync` to align with the tracked leaders' current positions at start.
 
 ### mirror (replay with position sync)
 
@@ -124,23 +213,7 @@ The snapshot sent when the subscription starts lists earlier fills. The bot mark
 node dist/cli.js mirror --leader 0x81d96d76e102f628fc2a4ce149ddab2c7ceef04d --sizing multiplier --multiplier 0.2 --sync --replay 25
 ```
 
-Example output:
-
-```text
-Syncing follower positions with the leader
-  [dry-run] mirror buy 0.2 BTC IOC at 46,710 (9,295.50 USD). multiplier 0.2
-
-[07:52:03.638] leader Close Long: sell 3.18124 BTC at 46,547.933 (148,080.15 USD) [replay]
-  [dry-run] mirror sell 0.12724 BTC IOC at 46,315 reduce-only (5,922.76 USD). closes 63.6% of the follower position
-[08:14:23.173] leader Open Long: buy 5 BTC at 46,624 (233,120.00 USD) [replay]
-  [dry-run] mirror buy 1 BTC IOC at 46,858 (46,624.00 USD). multiplier 0.2
-
-Summary (dry-run): 2 leader perpetual fills, 3 mirror orders simulated, 0 skipped, 0 rejected.
-Follower positions at end: BTC 1.07276
-Dry-run: no orders were submitted. Add --live to place mirror orders.
-```
-
-The 25 recent fills belong to two leader orders, so they merge into two leader trades.
+`--replay` also works with `--leaders` and `--config`, merging recent fills chronologically across all configured wallets.
 
 ### mirror (live)
 
@@ -148,8 +221,8 @@ The 25 recent fills belong to two leader orders, so they merge into two leader t
 # Mirror on testnet first
 node dist/cli.js mirror --leader 0xYourLeaderAddress --follower 0xYourAccountAddress --sizing multiplier --multiplier 0.1 --max-notional 100 --testnet --live
 
-# Mirror on mainnet with risk guards
-node dist/cli.js mirror --leader 0xYourLeaderAddress --follower 0xYourAccountAddress --max-notional 250 --max-position 1000 --max-leverage 3 --deny DOGE,kPEPE --live
+# Mirror multiple public wallets on mainnet with risk guards
+node dist/cli.js mirror --config wallets.json --follower 0xYourAccountAddress --max-notional 250 --max-position 1000 --max-leverage 3 --live
 ```
 
 Live mode needs `HYPERLIQUID_PRIVATE_KEY` and the follower account. Each mirror order is an IOC limit order priced from the leader fill price plus the slippage allowance (`--slippage-bps`, default 50). Closing orders are reduce-only. The bot tracks follower positions from the account state at start and from its own filled mirror orders.
@@ -164,8 +237,8 @@ node dist/cli.js status --json --testnet
 ## How mirroring works
 
 1. Each leader fill is classified from its `startPosition`, side and size as an open, a close or a flip.
-2. Partial fills of the same leader order are merged, keeping the earliest start position and a size weighted average price.
-3. Opening legs are sized by equity ratio, multiplier or fixed USD notional, then capped by the per trade, per position and leverage guards. Orders below 10 USD are skipped.
+2. Partial fills of the same leader order are merged per wallet, keeping the earliest start position and a size weighted average price.
+3. Opening legs are sized by equity ratio, multiplier or fixed USD notional (using per-wallet overrides when configured), then capped by the global per trade, per position and leverage guards. Orders below 10 USD are skipped.
 4. Closing legs close the same share of the follower position that the leader closed, as reduce-only orders. A partial close below 10 USD is skipped, and a full close is sent even when it is small.
 5. Coins on builder deployed perpetual markets and spot fills are skipped, because the bot mirrors the default perpetual markets.
 
@@ -175,7 +248,7 @@ node dist/cli.js status --json --testnet
 - Never use your main wallet private key, and never commit `.env` or share private keys.
 - `mirror` is a dry-run by default. Review the dry-run output before adding `--live`.
 - Start on testnet with `--testnet` and small sizes before mirroring on mainnet.
-- Copy trading follows another wallet's decisions. Set `--max-notional`, `--max-position` and `--max-leverage` to match the margin you want to commit.
+- Copy trading follows other wallets' decisions. Set `--max-notional`, `--max-position` and `--max-leverage` to match the margin you want to commit.
 
 ## Development
 
@@ -185,7 +258,7 @@ npm run build       # compile to dist/
 npm test            # unit tests with node:test
 ```
 
-The unit tests cover fill classification, flip splitting, partial fill merging, the three sizing modes, the minimum order value, the notional, position and leverage guards, coin filters, reduce-only closes and CLI argument parsing.
+The unit tests cover leaderboard and vault discovery, multi-wallet JSON config parsing, per-wallet sizing overrides, fill classification, flip splitting, partial fill merging, the three sizing modes, the minimum order value, the notional, position and leverage guards, coin filters, reduce-only closes and CLI argument parsing.
 
 ## Resources
 

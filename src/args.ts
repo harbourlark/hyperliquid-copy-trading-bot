@@ -2,7 +2,20 @@
  * Small argument parser built on Node.js built-ins only.
  */
 import { parseArgs } from 'node:util';
+import type { LeaderSort, LeaderSource, LeaderWindow } from './leaders.js';
 import type { SizingMode } from './mirror.js';
+import { loadWalletConfigFile, parseLeaderList, type WalletSpec } from './wallets.js';
+
+export interface LeadersOptions {
+  command: 'leaders';
+  source: LeaderSource;
+  window: LeaderWindow;
+  sort: LeaderSort;
+  minAccountValue?: number;
+  limit: number;
+  testnet: boolean;
+  json: boolean;
+}
 
 export interface InspectOptions {
   command: 'inspect';
@@ -14,7 +27,11 @@ export interface InspectOptions {
 
 export interface MirrorOptions {
   command: 'mirror';
+  /** Convenience primary leader address (first entry of leaders). */
   leader: string;
+  /** One or more public leader wallets to mirror. */
+  leaders: WalletSpec[];
+  configPath?: string;
   follower?: string;
   sizing?: SizingMode;
   multiplier: number;
@@ -44,24 +61,28 @@ export interface HelpResult {
   command: 'help';
 }
 
-export type ParsedArgs = InspectOptions | MirrorOptions | StatusOptions | HelpResult;
+export type ParsedArgs = LeadersOptions | InspectOptions | MirrorOptions | StatusOptions | HelpResult;
 
 export const USAGE = [
-  'hyperliquid-copy-trading-bot: copy trading bot for Hyperliquid perpetuals',
+  'hyperliquid-copy-trading-bot: copy trade any public Hyperliquid 0x wallet, whale, leaderboard trader or vault',
   '',
   'Usage:',
+  '  hl-copy leaders [--source leaderboard|vaults] [--window day|week|month|allTime]',
+  '                  [--sort pnl|roi|volume|account-value] [--min-account-value <USD>] [--limit <N>] [--json] [--testnet]',
   '  hl-copy inspect --leader <0x...> [--fills <N>] [--json] [--testnet]',
-  '  hl-copy mirror  --leader <0x...> [--sizing equity|multiplier|fixed] [--multiplier <X>] [--fixed-usd <USD>]',
+  '  hl-copy mirror  (--leader <0x...> | --leaders <0x...,0x...> | --config <wallets.json>)',
+  '                  [--sizing equity|multiplier|fixed] [--multiplier <X>] [--fixed-usd <USD>]',
   '                  [--follower <0x...>] [--follower-equity <USD>] [--max-notional <USD>] [--max-position <USD>]',
   '                  [--max-leverage <X>] [--allow <COINS>] [--deny <COINS>] [--slippage-bps <BPS>] [--sync]',
   '                  [--replay <N>] [--duration <SECONDS>] [--live] [--testnet]',
   '  hl-copy status  [--address <0x...>] [--json] [--testnet]',
   '',
   'Commands:',
-  '  inspect   Show a leader wallet\'s equity, open perpetual positions and recent fills.',
-  '  mirror    Follow a leader wallet\'s userFills WebSocket feed and mirror its trades.',
-  '            Dry-run by default: mirror orders are logged, never submitted. Add --live to trade.',
-  '  status    Show the follower account\'s equity, positions and open orders.',
+  '  leaders   List active public Hyperliquid leaderboard wallets or vaults with ready-to-mirror 0x addresses.',
+  "  inspect   Show any public wallet's equity, open perpetual positions and recent fills.",
+  "  mirror    Follow one or more public wallets' userFills WebSocket feeds and mirror their trades.",
+  '            No leader API key or opt-in is needed. Dry-run by default; add --live to place orders.',
+  "  status    Show the follower account's equity, positions and open orders.",
   '',
   'Environment:',
   '  HYPERLIQUID_PRIVATE_KEY      API wallet private key, required with --live.',
@@ -70,6 +91,13 @@ export const USAGE = [
 
 const OPTIONS = {
   leader: { type: 'string' },
+  leaders: { type: 'string' },
+  config: { type: 'string' },
+  source: { type: 'string' },
+  window: { type: 'string' },
+  sort: { type: 'string' },
+  'min-account-value': { type: 'string' },
+  limit: { type: 'string' },
   follower: { type: 'string' },
   address: { type: 'string' },
   fills: { type: 'string' },
@@ -152,6 +180,36 @@ function coinList(value: string | boolean | undefined, flag: string): string[] |
   return coins;
 }
 
+function parseLeaderSource(value: string | boolean | undefined): LeaderSource {
+  if (value === undefined) {
+    return 'leaderboard';
+  }
+  if (value === 'leaderboard' || value === 'vaults') {
+    return value;
+  }
+  throw new Error('--source must be leaderboard or vaults, received "' + String(value) + '"');
+}
+
+function parseLeaderWindow(value: string | boolean | undefined): LeaderWindow {
+  if (value === undefined) {
+    return 'week';
+  }
+  if (value === 'day' || value === 'week' || value === 'month' || value === 'allTime') {
+    return value;
+  }
+  throw new Error('--window must be day, week, month or allTime, received "' + String(value) + '"');
+}
+
+function parseLeaderSort(value: string | boolean | undefined): LeaderSort {
+  if (value === undefined) {
+    return 'pnl';
+  }
+  if (value === 'pnl' || value === 'roi' || value === 'volume' || value === 'account-value') {
+    return value;
+  }
+  throw new Error('--sort must be pnl, roi, volume or account-value, received "' + String(value) + '"');
+}
+
 export function parseCliArgs(argv: string[]): ParsedArgs {
   let parsed;
   try {
@@ -166,13 +224,34 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   if (values.help || first === undefined || first === 'help') {
     return { command: 'help' };
   }
-  if (first !== 'inspect' && first !== 'mirror' && first !== 'status') {
-    throw new Error('Unknown command "' + first + '". Use inspect, mirror or status.');
+  if (first !== 'leaders' && first !== 'inspect' && first !== 'mirror' && first !== 'status') {
+    throw new Error('Unknown command "' + first + '". Use leaders, inspect, mirror or status.');
   }
   if (positionals.length > 1) {
     throw new Error('Unexpected argument "' + positionals[1] + '"');
   }
   const testnet = values.testnet === true;
+
+  if (first === 'leaders') {
+    if (values.live) {
+      throw new Error('leaders only reads public stats. Use mirror --live to place orders.');
+    }
+    const minAccountValue =
+      values['min-account-value'] !== undefined
+        ? nonNegativeNumber(values['min-account-value'], '--min-account-value')
+        : undefined;
+    const limit = positiveInteger(values.limit, '--limit') ?? 10;
+    return {
+      command: 'leaders',
+      source: parseLeaderSource(values.source),
+      window: parseLeaderWindow(values.window),
+      sort: parseLeaderSort(values.sort),
+      ...(minAccountValue !== undefined ? { minAccountValue } : {}),
+      limit,
+      testnet,
+      json: values.json === true,
+    };
+  }
 
   if (first === 'inspect') {
     if (values.live) {
@@ -201,7 +280,36 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   }
 
   if (values.json) {
-    throw new Error('--json is available for inspect and status');
+    throw new Error('--json is available for leaders, inspect and status');
+  }
+
+  const leaderSources = [
+    values.leader !== undefined ? '--leader' : undefined,
+    values.leaders !== undefined ? '--leaders' : undefined,
+    values.config !== undefined ? '--config' : undefined,
+  ].filter((entry): entry is string => entry !== undefined);
+  if (leaderSources.length === 0) {
+    throw new Error('Pass --leader <0x...>, --leaders <0x...,0x...> or --config <wallets.json>.');
+  }
+  if (leaderSources.length > 1) {
+    throw new Error('Use only one of --leader, --leaders or --config, received ' + leaderSources.join(' and '));
+  }
+
+  let leaders: WalletSpec[];
+  let configPath: string | undefined;
+  if (values.leader !== undefined) {
+    leaders = [{ address: parseAddress(values.leader, '--leader') }];
+  } else if (values.leaders !== undefined) {
+    if (typeof values.leaders !== 'string') {
+      throw new Error('--leaders needs a comma separated list of 0x wallet addresses');
+    }
+    leaders = parseLeaderList(values.leaders, '--leaders');
+  } else {
+    if (typeof values.config !== 'string' || values.config.trim() === '') {
+      throw new Error('--config needs a path to a JSON file');
+    }
+    configPath = values.config.trim();
+    leaders = loadWalletConfigFile(configPath);
   }
 
   const multiplier = positiveNumber(values.multiplier, '--multiplier');
@@ -242,7 +350,9 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
 
   return {
     command: 'mirror',
-    leader: parseAddress(values.leader, '--leader'),
+    leader: leaders[0]!.address,
+    leaders,
+    ...(configPath !== undefined ? { configPath } : {}),
     ...(follower !== undefined ? { follower } : {}),
     ...(sizing !== undefined ? { sizing } : {}),
     multiplier: multiplier ?? 1,

@@ -1,7 +1,7 @@
 {
   "name": "hyperliquid-copy-trading-bot",
   "version": "1.0.0",
-  "description": "TypeScript copy trading bot for Hyperliquid perpetuals: inspect leader wallets, mirror leader fills from the userFills WebSocket feed with proportional sizing and risk guards, dry-run by default, built with @siebly/hyperliquid-api.",
+  "description": "Copy trade any public Hyperliquid 0x wallet, whale address, leaderboard trader or vault in TypeScript. No leader API key needed. Discover top wallets, track multiple addresses on userFills WebSockets with risk guards, dry-run by default, built with @siebly/hyperliquid-api.",
   "type": "module",
   "bin": {
     "hl-copy": "./dist/cli.js"
@@ -9,7 +9,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "wallets.example.json"
   ],
   "scripts": {
     "clean": "node scripts/clean.mjs",
@@ -23,10 +24,14 @@
     "hyperliquid",
     "hyperliquid-api",
     "copy-trading",
+    "whale-tracker",
+    "whale-watching",
     "trading-bot",
     "perpetuals",
     "typescript",
+    "nodejs",
     "websocket",
+    "crypto-trading",
     "siebly"
   ],
   "license": "MIT",

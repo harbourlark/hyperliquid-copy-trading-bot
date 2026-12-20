@@ -11,17 +11,24 @@ import {
 } from '../hyperliquid.js';
 import {
   applyFill,
+  coinAllowed,
   equityRatio,
   planMirrorOrder,
   type FollowerState,
   type MirrorConfig,
   type MirrorOrder,
-  type SizingMode,
 } from '../mirror.js';
 import { toOrderWire } from '../mirror-order.js';
 import { describeOutcome, readOrderOutcomes } from '../orders.js';
 import { formatPrice, formatSize } from '../precision.js';
 import { formatPriceDisplay, formatTime, formatUsd, renderTable, type Column } from '../table.js';
+import {
+  resolveWalletMirrorConfig,
+  walletDisplay,
+  walletTag,
+  type GlobalMirrorDefaults,
+  type WalletSpec,
+} from '../wallets.js';
 
 /** Partial fills of one leader order usually arrive within a few milliseconds. */
 const PARTIAL_FILL_WINDOW_MS = 400;
@@ -34,12 +41,30 @@ interface Stats {
   spotSkipped: number;
 }
 
-interface Setup {
+interface LeaderContext {
+  wallet: WalletSpec;
+  tag: string;
   config: MirrorConfig;
+  leaderPositions: Map<string, number>;
+  stats: Stats;
+}
+
+interface Setup {
+  leaders: LeaderContext[];
+  leadersByAddress: Map<string, LeaderContext>;
+  defaults: GlobalMirrorDefaults;
   followerAddress?: string;
   markets: Map<string, PerpMarket>;
   state: FollowerState;
-  leaderPositions: Map<string, number>;
+}
+
+interface BufferedFill {
+  leader: LeaderContext;
+  fill: UserFill;
+}
+
+function emptyStats(): Stats {
+  return { leaderFills: 0, mirrored: 0, skipped: 0, rejected: 0, spotSkipped: 0 };
 }
 
 function positionsOf(summary: { assetPositions: Array<{ position: { coin: string; szi: string } }> }): Map<string, number> {
@@ -67,44 +92,61 @@ async function prepare(options: MirrorOptions, client: RestClient): Promise<Setu
     requirePrivateKey();
   }
   const followerAddress = resolveFollower(options);
-  if (followerAddress === options.leader) {
-    throw new Error('The follower account is the same as the leader wallet. Choose a different follower.');
+  for (const wallet of options.leaders) {
+    if (followerAddress === wallet.address) {
+      throw new Error(
+        'The follower account is the same as leader wallet ' + walletDisplay(wallet) + '. Choose a different follower.',
+      );
+    }
   }
   if (options.live && !followerAddress) {
     throw new Error('--live needs the follower account. Pass --follower 0x... or set HYPERLIQUID_ACCOUNT_ADDRESS.');
   }
 
-  const [markets, leaderSummary, followerSummary] = await Promise.all([
+  const [markets, followerSummary, ...leaderSummaries] = await Promise.all([
     loadPerpMarkets(client),
-    client.getPerpAccountSummary({ user: options.leader }),
     followerAddress ? client.getPerpAccountSummary({ user: followerAddress }) : Promise.resolve(undefined),
+    ...options.leaders.map((wallet) => client.getPerpAccountSummary({ user: wallet.address })),
   ]);
 
-  const leaderEquity = Number(leaderSummary.marginSummary.accountValue);
   const followerEquity = followerSummary
     ? Number(followerSummary.marginSummary.accountValue)
     : (options.followerEquity ?? 0);
 
-  let sizing: SizingMode;
-  if (options.sizing) {
-    sizing = options.sizing;
-  } else if (followerAddress || options.followerEquity !== undefined) {
-    sizing = 'equity';
-  } else {
-    sizing = 'multiplier';
-  }
-  if (sizing === 'equity') {
-    if (!(leaderEquity > 0)) {
-      throw new Error('The leader account value is zero, so equity sizing is unavailable. Use --sizing multiplier or --sizing fixed.');
-    }
-    if (!(followerEquity > 0)) {
-      throw new Error(
-        'Equity sizing needs the follower equity. Pass --follower 0x... (or set HYPERLIQUID_ACCOUNT_ADDRESS), pass --follower-equity <USD> for a dry-run, or choose --sizing multiplier or --sizing fixed.',
-      );
-    }
-  }
   if (options.maxLeverage !== undefined && !(followerEquity > 0)) {
     throw new Error('--max-leverage needs the follower equity. Pass --follower 0x... or --follower-equity <USD>.');
+  }
+
+  const defaults: GlobalMirrorDefaults = {
+    ...(options.sizing !== undefined ? { sizing: options.sizing } : {}),
+    multiplier: options.multiplier,
+    ...(options.fixedUsd !== undefined ? { fixedUsd: options.fixedUsd } : {}),
+    followerEquity,
+    hasFollowerEquity: Boolean(followerAddress) || options.followerEquity !== undefined,
+    ...(options.maxNotionalUsd !== undefined ? { maxNotionalUsd: options.maxNotionalUsd } : {}),
+    ...(options.maxPositionUsd !== undefined ? { maxPositionUsd: options.maxPositionUsd } : {}),
+    ...(options.maxLeverage !== undefined ? { maxLeverage: options.maxLeverage } : {}),
+    ...(options.allow !== undefined ? { allow: options.allow } : {}),
+    ...(options.deny !== undefined ? { deny: options.deny } : {}),
+    slippageBps: options.slippageBps,
+  };
+
+  const leaders: LeaderContext[] = [];
+  const leadersByAddress = new Map<string, LeaderContext>();
+  for (let i = 0; i < options.leaders.length; i += 1) {
+    const wallet = options.leaders[i]!;
+    const summary = leaderSummaries[i]!;
+    const leaderEquity = Number(summary.marginSummary.accountValue);
+    const config = resolveWalletMirrorConfig(defaults, wallet, leaderEquity);
+    const ctx: LeaderContext = {
+      wallet,
+      tag: walletTag(wallet),
+      config,
+      leaderPositions: positionsOf(summary),
+      stats: emptyStats(),
+    };
+    leaders.push(ctx);
+    leadersByAddress.set(wallet.address, ctx);
   }
 
   const marketMap = new Map<string, PerpMarket>();
@@ -114,26 +156,13 @@ async function prepare(options: MirrorOptions, client: RestClient): Promise<Setu
     mids.set(market.asset.name, Number(market.context.midPx ?? market.context.markPx));
   }
 
-  const config: MirrorConfig = {
-    sizing,
-    multiplier: options.multiplier,
-    ...(options.fixedUsd !== undefined ? { fixedUsd: options.fixedUsd } : {}),
-    followerEquity,
-    leaderEquity,
-    ...(options.maxNotionalUsd !== undefined ? { maxNotionalUsd: options.maxNotionalUsd } : {}),
-    ...(options.maxPositionUsd !== undefined ? { maxPositionUsd: options.maxPositionUsd } : {}),
-    ...(options.maxLeverage !== undefined ? { maxLeverage: options.maxLeverage } : {}),
-    ...(options.allow !== undefined ? { allow: options.allow } : {}),
-    ...(options.deny !== undefined ? { deny: options.deny } : {}),
-    slippageBps: options.slippageBps,
-  };
-
   return {
-    config,
+    leaders,
+    leadersByAddress,
+    defaults,
     ...(followerAddress !== undefined ? { followerAddress } : {}),
     markets: marketMap,
     state: { positions: followerSummary ? positionsOf(followerSummary) : new Map(), mids },
-    leaderPositions: positionsOf(leaderSummary),
   };
 }
 
@@ -151,53 +180,103 @@ function describeSizing(config: MirrorConfig): string {
   }
 }
 
+function describeFilters(config: Pick<MirrorConfig, 'allow' | 'deny'>): string {
+  if (config.allow) {
+    return 'allow ' + config.allow.join(', ');
+  }
+  if (config.deny) {
+    return 'deny ' + config.deny.join(', ');
+  }
+  return 'all perps';
+}
+
 function printSetup(options: MirrorOptions, setup: Setup): void {
-  const { config } = setup;
-  console.log('Leader ' + options.leader + ' (' + networkName(options.testnet) + ')');
+  const multi = setup.leaders.length > 1;
+  if (!multi) {
+    const only = setup.leaders[0]!;
+    console.log('Leader ' + walletDisplay(only.wallet) + ' (' + networkName(options.testnet) + ')');
+  } else {
+    console.log(
+      'Leaders (' + setup.leaders.length + ' public wallets on ' + networkName(options.testnet) +
+        (options.configPath ? ', from ' + options.configPath : '') + ')',
+    );
+  }
   console.log(
     'Follower ' + (setup.followerAddress ?? 'none, simulated from a flat start') +
-      (setup.followerAddress ? '' : config.followerEquity > 0 ? ', equity ' + formatUsd(config.followerEquity) + ' USD' : ''),
+      (setup.followerAddress ? '' : setup.defaults.followerEquity > 0 ? ', equity ' + formatUsd(setup.defaults.followerEquity) + ' USD' : ''),
   );
   console.log('Mode: ' + (options.live ? 'LIVE' : 'dry-run'));
-  console.log('Sizing: ' + describeSizing(config));
+  if (!multi) {
+    console.log('Sizing: ' + describeSizing(setup.leaders[0]!.config));
+  }
   const guards = [
-    config.maxNotionalUsd !== undefined ? 'max ' + formatUsd(config.maxNotionalUsd) + ' USD per trade' : undefined,
-    config.maxPositionUsd !== undefined ? 'max ' + formatUsd(config.maxPositionUsd) + ' USD per position' : undefined,
-    config.maxLeverage !== undefined ? 'max ' + config.maxLeverage + 'x leverage' : undefined,
-    config.allow ? 'allow ' + config.allow.join(', ') : undefined,
-    config.deny ? 'deny ' + config.deny.join(', ') : undefined,
-    'IOC slippage ' + config.slippageBps + ' bps',
+    setup.defaults.maxNotionalUsd !== undefined ? 'max ' + formatUsd(setup.defaults.maxNotionalUsd) + ' USD per trade' : undefined,
+    setup.defaults.maxPositionUsd !== undefined ? 'max ' + formatUsd(setup.defaults.maxPositionUsd) + ' USD per position' : undefined,
+    setup.defaults.maxLeverage !== undefined ? 'max ' + setup.defaults.maxLeverage + 'x leverage' : undefined,
+    !multi && setup.leaders[0]!.config.allow ? 'allow ' + setup.leaders[0]!.config.allow.join(', ') : undefined,
+    !multi && setup.leaders[0]!.config.deny ? 'deny ' + setup.leaders[0]!.config.deny.join(', ') : undefined,
+    'IOC slippage ' + setup.defaults.slippageBps + ' bps',
   ].filter((entry): entry is string => entry !== undefined);
   console.log('Guards: ' + guards.join('   '));
 
-  const coins = new Set([...setup.leaderPositions.keys(), ...setup.state.positions.keys()]);
-  console.log('\nLeader and follower positions at start');
-  if (coins.size === 0) {
-    console.log('  none');
-  } else {
+  if (multi) {
     const columns: Column[] = [
-      { header: 'Coin' },
-      { header: 'Leader size', align: 'right' },
-      { header: 'Follower size', align: 'right' },
+      { header: 'Tag' },
+      { header: 'Public address' },
+      { header: 'Equity (USD)', align: 'right' },
+      { header: 'Sizing' },
+      { header: 'Coins' },
+      { header: 'Open pos', align: 'right' },
     ];
+    console.log('');
     console.log(
       renderTable(
         columns,
-        [...coins].sort().map((coin) => [
-          coin,
-          String(setup.leaderPositions.get(coin) ?? 0),
-          String(setup.state.positions.get(coin) ?? 0),
+        setup.leaders.map((ctx) => [
+          ctx.tag,
+          ctx.wallet.address,
+          formatUsd(ctx.config.leaderEquity),
+          ctx.config.sizing === 'fixed'
+            ? 'fixed ' + formatUsd(ctx.config.fixedUsd ?? 0) + ' USD'
+            : ctx.config.sizing === 'equity'
+              ? 'equity ' + equityRatio(ctx.config).toFixed(4) + ' x ' + ctx.config.multiplier
+              : 'multiplier ' + ctx.config.multiplier + 'x',
+          describeFilters(ctx.config),
+          String(ctx.leaderPositions.size),
         ]),
       ),
     );
+  } else {
+    const only = setup.leaders[0]!;
+    const coins = new Set([...only.leaderPositions.keys(), ...setup.state.positions.keys()]);
+    console.log('\nLeader and follower positions at start');
+    if (coins.size === 0) {
+      console.log('  none');
+    } else {
+      const columns: Column[] = [
+        { header: 'Coin' },
+        { header: 'Leader size', align: 'right' },
+        { header: 'Follower size', align: 'right' },
+      ];
+      console.log(
+        renderTable(
+          columns,
+          [...coins].sort().map((coin) => [
+            coin,
+            String(only.leaderPositions.get(coin) ?? 0),
+            String(setup.state.positions.get(coin) ?? 0),
+          ]),
+        ),
+      );
+    }
   }
   console.log('');
 }
 
 class MirrorEngine {
-  readonly stats: Stats = { leaderFills: 0, mirrored: 0, skipped: 0, rejected: 0, spotSkipped: 0 };
+  readonly stats: Stats = emptyStats();
   private readonly seen = new Set<string>();
-  private pending: UserFill[] = [];
+  private pending: BufferedFill[] = [];
   private timer: NodeJS.Timeout | undefined;
 
   constructor(
@@ -206,8 +285,8 @@ class MirrorEngine {
     private readonly client: RestClient,
   ) {}
 
-  markSeen(fill: UserFill): boolean {
-    const id = fill.tid + ':' + fill.oid;
+  markSeen(leader: LeaderContext, fill: UserFill): boolean {
+    const id = leader.wallet.address + ':' + fill.tid + ':' + fill.oid;
     if (this.seen.has(id)) {
       return false;
     }
@@ -215,9 +294,9 @@ class MirrorEngine {
     return true;
   }
 
-  /** Collects partial fills so they can be merged per leader order. */
-  buffer(fill: UserFill): void {
-    this.pending.push(fill);
+  /** Collects partial fills so they can be merged per leader wallet and order. */
+  buffer(leader: LeaderContext, fill: UserFill): void {
+    this.pending.push({ leader, fill });
   }
 
   scheduleFlush(flush: () => void): void {
@@ -227,7 +306,7 @@ class MirrorEngine {
     this.timer = setTimeout(flush, PARTIAL_FILL_WINDOW_MS);
   }
 
-  /** Mirrors buffered fills, merging partial fills of the same leader order. */
+  /** Mirrors buffered fills, merging partial fills of the same leader order per wallet. */
   async flush(): Promise<void> {
     if (this.timer) {
       clearTimeout(this.timer);
@@ -235,25 +314,52 @@ class MirrorEngine {
     }
     const batch = this.pending;
     this.pending = [];
-    for (const fill of mergePartialFills(batch)) {
-      const parts = batch.filter((entry) => entry.oid === fill.oid && entry.coin === fill.coin).length;
-      await this.onLeaderFill(fill, parts > 1 ? ' (' + parts + ' partial fills merged)' : '');
+    const byLeader = new Map<string, { leader: LeaderContext; fills: UserFill[] }>();
+    for (const item of batch) {
+      let group = byLeader.get(item.leader.wallet.address);
+      if (!group) {
+        group = { leader: item.leader, fills: [] };
+        byLeader.set(item.leader.wallet.address, group);
+      }
+      group.fills.push(item.fill);
+    }
+    const mergedEntries: Array<{ leader: LeaderContext; fill: UserFill; parts: number }> = [];
+    for (const group of byLeader.values()) {
+      for (const fill of mergePartialFills(group.fills)) {
+        const parts = group.fills.filter((entry) => entry.oid === fill.oid && entry.coin === fill.coin).length;
+        mergedEntries.push({ leader: group.leader, fill, parts });
+      }
+    }
+    mergedEntries.sort((a, b) => a.fill.time - b.fill.time);
+    for (const entry of mergedEntries) {
+      await this.onLeaderFill(
+        entry.leader,
+        entry.fill,
+        entry.parts > 1 ? ' (' + entry.parts + ' partial fills merged)' : '',
+      );
     }
   }
 
-  async onLeaderFill(fill: UserFill, label = ''): Promise<void> {
+  private leaderPrefix(leader: LeaderContext): string {
+    return '[' + leader.tag + ']';
+  }
+
+  async onLeaderFill(leader: LeaderContext, fill: UserFill, label = ''): Promise<void> {
     if (isSpotCoin(fill.coin)) {
       this.stats.spotSkipped += 1;
+      leader.stats.spotSkipped += 1;
       return;
     }
     this.stats.leaderFills += 1;
+    leader.stats.leaderFills += 1;
     const side = fill.side === 'B' ? 'buy' : 'sell';
+    const prefix = this.leaderPrefix(leader);
     console.log(
-      '[' + formatTime(new Date(fill.time)) + '] leader ' + fill.dir + ': ' + side + ' ' + fill.sz + ' ' + fill.coin +
+      '[' + formatTime(new Date(fill.time)) + '] ' + prefix + ' ' + fill.dir + ': ' + side + ' ' + fill.sz + ' ' + fill.coin +
         ' at ' + formatPriceDisplay(fill.px) + ' (' + formatUsd(Number(fill.px) * Number(fill.sz)) + ' USD)' + label,
     );
     for (const leg of splitFill(fill)) {
-      await this.onLeg(leg);
+      await this.onLeg(leg, leader.config, leader);
     }
   }
 
@@ -261,22 +367,25 @@ class MirrorEngine {
     return this.setup.markets.get(coin);
   }
 
-  private async onLeg(leg: FillLeg): Promise<void> {
+  private async onLeg(leg: FillLeg, config: MirrorConfig, leader?: LeaderContext): Promise<void> {
+    const tag = leader ? '[' + leader.tag + '] ' : '';
     const market = this.market(leg.coin);
     if (!market) {
       this.stats.skipped += 1;
+      if (leader) leader.stats.skipped += 1;
       console.log(
-        '  skip: ' + leg.coin +
+        '  ' + tag + 'skip: ' + leg.coin +
           (leg.coin.includes(':')
             ? ' is a builder deployed perpetual, which this bot leaves out'
             : ' is not a listed perpetual on this network'),
       );
       return;
     }
-    const decision = planMirrorOrder(leg, this.setup.config, this.setup.state);
+    const decision = planMirrorOrder(leg, config, this.setup.state);
     if (decision.kind === 'skip') {
       this.stats.skipped += 1;
-      console.log('  skip ' + leg.action + ': ' + decision.reason);
+      if (leader) leader.stats.skipped += 1;
+      console.log('  ' + tag + 'skip ' + leg.action + ': ' + decision.reason);
       return;
     }
     const order = decision.order;
@@ -288,13 +397,15 @@ class MirrorEngine {
       price = formatPrice(order.price, szDecimals, order.isBuy ? 'up' : 'down');
     } catch (error) {
       this.stats.skipped += 1;
-      console.log('  skip ' + leg.action + ': ' + (error instanceof Error ? error.message : String(error)));
+      if (leader) leader.stats.skipped += 1;
+      console.log('  ' + tag + 'skip ' + leg.action + ': ' + (error instanceof Error ? error.message : String(error)));
       return;
     }
     const roundedNotional = Number(size) * Number(price);
     if (!order.reduceOnly && roundedNotional < 10) {
       this.stats.skipped += 1;
-      console.log('  skip open: order of ' + roundedNotional.toFixed(2) + ' USD rounds below the 10 USD minimum order value');
+      if (leader) leader.stats.skipped += 1;
+      console.log('  ' + tag + 'skip open: order of ' + roundedNotional.toFixed(2) + ' USD rounds below the 10 USD minimum order value');
       return;
     }
     const rounded: MirrorOrder = { ...order, size: Number(size), notionalUsd: Number(size) * leg.price };
@@ -305,7 +416,8 @@ class MirrorEngine {
     if (!this.live) {
       applyFill(this.setup.state, rounded);
       this.stats.mirrored += 1;
-      console.log('  [dry-run] mirror ' + text + '. ' + order.notes.join(', '));
+      if (leader) leader.stats.mirrored += 1;
+      console.log('  ' + tag + '[dry-run] mirror ' + text + '. ' + order.notes.join(', '));
       return;
     }
 
@@ -318,39 +430,70 @@ class MirrorEngine {
       if (outcome && outcome.status === 'filled') {
         applyFill(this.setup.state, rounded, Number(outcome.filledSize ?? size));
         this.stats.mirrored += 1;
-        console.log('  mirror ' + text + ': ' + describeOutcome(outcome));
+        if (leader) leader.stats.mirrored += 1;
+        console.log('  ' + tag + 'mirror ' + text + ': ' + describeOutcome(outcome));
       } else {
         this.stats.rejected += 1;
-        console.log('  mirror ' + text + ': ' + (outcome ? describeOutcome(outcome) : 'no status returned'));
+        if (leader) leader.stats.rejected += 1;
+        console.log('  ' + tag + 'mirror ' + text + ': ' + (outcome ? describeOutcome(outcome) : 'no status returned'));
       }
     } catch (error) {
       this.stats.rejected += 1;
-      console.error('  mirror ' + text + ' failed: ' + (error instanceof Error ? error.message : String(error)));
+      if (leader) leader.stats.rejected += 1;
+      console.error('  ' + tag + 'mirror ' + text + ' failed: ' + (error instanceof Error ? error.message : String(error)));
     }
   }
 
-  /** Aligns follower positions with the leader's current positions, scaled by the sizing settings. */
+  /** Aligns follower positions with the combined target positions of all tracked leaders. */
   async syncPositions(): Promise<void> {
-    const { config, state } = this.setup;
-    console.log('Syncing follower positions with the leader');
-    const coins = new Set([...this.setup.leaderPositions.keys(), ...state.positions.keys()]);
+    const { state, defaults, leaders } = this.setup;
+    console.log(
+      leaders.length === 1
+        ? 'Syncing follower positions with ' + leaders[0]!.tag
+        : 'Syncing follower positions across ' + leaders.length + ' leader wallets',
+    );
+    const coins = new Set<string>(state.positions.keys());
+    for (const ctx of leaders) {
+      for (const coin of ctx.leaderPositions.keys()) {
+        coins.add(coin);
+      }
+    }
+    const syncConfig: MirrorConfig = {
+      sizing: 'multiplier',
+      multiplier: 1,
+      followerEquity: defaults.followerEquity,
+      leaderEquity: 1,
+      ...(defaults.maxNotionalUsd !== undefined ? { maxNotionalUsd: defaults.maxNotionalUsd } : {}),
+      ...(defaults.maxPositionUsd !== undefined ? { maxPositionUsd: defaults.maxPositionUsd } : {}),
+      ...(defaults.maxLeverage !== undefined ? { maxLeverage: defaults.maxLeverage } : {}),
+      slippageBps: defaults.slippageBps,
+    };
+
     for (const coin of [...coins].sort()) {
       const mid = state.mids.get(coin);
       const market = this.market(coin);
       if (!market || mid === undefined || !(mid > 0)) {
         continue;
       }
-      const leader = this.setup.leaderPositions.get(coin) ?? 0;
-      let target: number;
-      if (config.sizing === 'equity') {
-        target = leader * equityRatio(config) * config.multiplier;
-      } else if (config.sizing === 'multiplier') {
-        target = leader * config.multiplier;
-      } else {
-        target = leader === 0 ? 0 : Math.sign(leader) * ((config.fixedUsd ?? 0) / mid);
+      let target = 0;
+      for (const ctx of leaders) {
+        if (!coinAllowed(coin, ctx.config)) {
+          continue;
+        }
+        const leaderPos = ctx.leaderPositions.get(coin) ?? 0;
+        if (leaderPos === 0) {
+          continue;
+        }
+        if (ctx.config.sizing === 'equity') {
+          target += leaderPos * equityRatio(ctx.config) * ctx.config.multiplier;
+        } else if (ctx.config.sizing === 'multiplier') {
+          target += leaderPos * ctx.config.multiplier;
+        } else {
+          target += Math.sign(leaderPos) * ((ctx.config.fixedUsd ?? 0) / mid);
+        }
       }
-      if (config.maxPositionUsd !== undefined && Math.abs(target) * mid > config.maxPositionUsd) {
-        target = Math.sign(target) * (config.maxPositionUsd / mid);
+      if (defaults.maxPositionUsd !== undefined && Math.abs(target) * mid > defaults.maxPositionUsd) {
+        target = Math.sign(target) * (defaults.maxPositionUsd / mid);
       }
       const current = state.positions.get(coin) ?? 0;
       const diff = target - current;
@@ -358,7 +501,6 @@ class MirrorEngine {
         continue;
       }
       const isBuy = diff > 0;
-      // Reducing when the order moves the position towards zero without crossing it.
       const reducing = current !== 0 && Math.sign(diff) !== Math.sign(current) && Math.abs(diff) <= Math.abs(current) + 1e-12;
       const base = {
         coin,
@@ -375,30 +517,39 @@ class MirrorEngine {
         ? { ...base, action: 'close', size: Math.abs(diff), closeFraction: Math.abs(diff) / Math.abs(current) }
         : { ...base, action: 'open', size: Math.abs(diff) };
       if (reducing) {
-        await this.onSyncLeg(leg, Math.abs(diff));
+        await this.onLeg(leg, syncConfig);
       } else if (current !== 0 && Math.sign(current) !== Math.sign(target) && target !== 0) {
-        // Flip: close the current position first, then open the target.
-        await this.onSyncLeg({ ...base, isBuy, action: 'close', size: Math.abs(current), closeFraction: 1, leaderStart: current }, Math.abs(current));
-        await this.onSyncLeg({ ...leg, size: Math.abs(target) }, Math.abs(target));
+        await this.onLeg(
+          { ...base, isBuy, action: 'close', size: Math.abs(current), closeFraction: 1, leaderStart: current },
+          syncConfig,
+        );
+        await this.onLeg({ ...leg, size: Math.abs(target) }, syncConfig);
       } else {
-        await this.onSyncLeg(leg, Math.abs(diff));
+        await this.onLeg(leg, syncConfig);
       }
     }
     console.log('');
   }
 
-  private async onSyncLeg(leg: FillLeg, size: number): Promise<void> {
-    await this.onLeg({ ...leg, size });
-  }
-
   summary(): string {
     const mode = this.live ? 'live' : 'dry-run';
+    const walletCount = this.setup.leaders.length;
     const lines = [
       '',
-      'Summary (' + mode + '): ' + this.stats.leaderFills + ' leader perpetual fills, ' + this.stats.mirrored +
-        ' mirror order' + (this.stats.mirrored === 1 ? '' : 's') + ' ' + (this.live ? 'filled' : 'simulated') + ', ' + this.stats.skipped + ' skipped, ' +
-        this.stats.rejected + ' rejected' + (this.stats.spotSkipped ? ', ' + this.stats.spotSkipped + ' spot fills ignored' : '') + '.',
+      'Summary (' + mode + ', ' + walletCount + ' leader wallet' + (walletCount === 1 ? '' : 's') + '): ' +
+        this.stats.leaderFills + ' leader perpetual fills, ' + this.stats.mirrored +
+        ' mirror order' + (this.stats.mirrored === 1 ? '' : 's') + ' ' + (this.live ? 'filled' : 'simulated') + ', ' +
+        this.stats.skipped + ' skipped, ' + this.stats.rejected + ' rejected' +
+        (this.stats.spotSkipped ? ', ' + this.stats.spotSkipped + ' spot fills ignored' : '') + '.',
     ];
+    if (walletCount > 1) {
+      for (const ctx of this.setup.leaders) {
+        lines.push(
+          '  [' + ctx.tag + '] ' + ctx.stats.leaderFills + ' fills, ' + ctx.stats.mirrored + ' mirrored, ' +
+            ctx.stats.skipped + ' skipped, ' + ctx.stats.rejected + ' rejected',
+        );
+      }
+    }
     const positions = [...this.setup.state.positions.entries()];
     lines.push(
       'Follower positions at end: ' +
@@ -421,15 +572,31 @@ export async function runMirror(options: MirrorOptions): Promise<void> {
     if (options.live) {
       throw new Error('--replay only runs in dry-run mode');
     }
-    const fills = await client.getUserFills({ user: options.leader });
-    const replay = [...fills].sort((a, b) => a.time - b.time).slice(-options.replay);
-    console.log('Replaying the last ' + replay.length + ' leader fills in dry-run mode.\n');
+    const perLeaderFills = await Promise.all(
+      setup.leaders.map(async (leader) => {
+        const fills = await client.getUserFills({ user: leader.wallet.address });
+        const recent = [...fills].sort((a, b) => a.time - b.time).slice(-options.replay!);
+        return { leader, recent };
+      }),
+    );
+    const totalRaw = perLeaderFills.reduce((sum, entry) => sum + entry.recent.length, 0);
+    console.log(
+      'Replaying ' + totalRaw + ' recent fills across ' + setup.leaders.length + ' leader wallet' +
+        (setup.leaders.length === 1 ? '' : 's') + ' in dry-run mode.\n',
+    );
     if (options.sync) {
       await engine.syncPositions();
     }
-    const fresh = replay.filter((fill) => engine.markSeen(fill));
-    for (const fill of mergePartialFills(fresh)) {
-      await engine.onLeaderFill(fill, ' [replay]');
+    const timeline: Array<{ leader: LeaderContext; fill: UserFill }> = [];
+    for (const { leader, recent } of perLeaderFills) {
+      const fresh = recent.filter((fill) => engine.markSeen(leader, fill));
+      for (const fill of mergePartialFills(fresh)) {
+        timeline.push({ leader, fill });
+      }
+    }
+    timeline.sort((a, b) => a.fill.time - b.fill.time);
+    for (const entry of timeline) {
+      await engine.onLeaderFill(entry.leader, entry.fill, ' [replay]');
     }
     console.log(engine.summary());
     return;
@@ -443,39 +610,60 @@ export async function runMirror(options: MirrorOptions): Promise<void> {
     });
   };
 
-  let ready = false;
+  const snapshotsSeen = new Set<string>();
+  let synced = false;
   ws.on('message', (event) => {
     if (event.channel !== 'userFills') {
       return;
     }
     const data = event.data;
+    const leader = setup.leadersByAddress.get(data.user.toLowerCase());
+    if (!leader) {
+      return;
+    }
     if (data.isSnapshot) {
-      // The snapshot lists earlier fills. Mark them as seen so only new fills are mirrored.
+      // Each leader's initial snapshot lists earlier fills. Mark them as seen so only new fills are mirrored.
       for (const fill of data.fills) {
-        engine.markSeen(fill);
+        engine.markSeen(leader, fill);
       }
-      if (!ready) {
-        ready = true;
-        console.log('Subscribed to the leader userFills feed. Earlier fills in the snapshot are skipped.\n');
-        if (options.sync) {
-          enqueue(() => engine.syncPositions());
+      if (!snapshotsSeen.has(leader.wallet.address)) {
+        snapshotsSeen.add(leader.wallet.address);
+        console.log(
+          'Subscribed to [' + leader.tag + '] userFills feed (' + snapshotsSeen.size + '/' + setup.leaders.length +
+            '). Earlier fills in the snapshot are skipped.',
+        );
+        if (snapshotsSeen.size === setup.leaders.length) {
+          console.log('');
+          if (options.sync && !synced) {
+            synced = true;
+            enqueue(() => engine.syncPositions());
+          }
         }
       }
       return;
     }
+    let buffered = false;
     for (const fill of data.fills) {
-      if (engine.markSeen(fill)) {
-        engine.buffer(fill);
+      if (engine.markSeen(leader, fill)) {
+        engine.buffer(leader, fill);
+        buffered = true;
       }
     }
-    engine.scheduleFlush(() => enqueue(() => engine.flush()));
+    if (buffered) {
+      engine.scheduleFlush(() => enqueue(() => engine.flush()));
+    }
   });
   ws.on('exception', (event) => {
     console.error('WebSocket notice:', JSON.stringify(event.event ?? event));
   });
 
-  await ws.subscribe({ type: 'userFills', user: options.leader });
-  console.log('Watching leader fills on ' + networkName(options.testnet) + '. Press Ctrl+C to stop.\n');
+  await Promise.all(
+    setup.leaders.map((leader) => ws.subscribe({ type: 'userFills', user: leader.wallet.address })),
+  );
+  console.log(
+    'Watching ' + setup.leaders.length + ' public leader wallet' + (setup.leaders.length === 1 ? '' : 's') +
+      ' on ' + networkName(options.testnet) + '. Press Ctrl+C to stop.\n',
+  );
 
   await new Promise<void>((resolve) => {
     let stopping = false;
@@ -497,4 +685,3 @@ export async function runMirror(options: MirrorOptions): Promise<void> {
   ws.close();
   console.log(engine.summary());
 }
-
