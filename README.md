@@ -2,6 +2,8 @@
 
 Copy trade any public Hyperliquid `0x...` wallet, whale address, leaderboard trader or public vault in real time with TypeScript. No leader API key or opt-in is required: Hyperliquid exposes every wallet's positions and live `userFills` WebSocket stream publicly, so any public on-chain address can be inspected and mirrored immediately.
 
+![Hyperliquid Copy Trading Bot Demo](assets/demo.gif)
+
 Built on [`@siebly/hyperliquid-api`](https://www.npmjs.com/package/@siebly/hyperliquid-api), the leading community maintained open-source SDK for Hyperliquid ([Hyperliquid TypeScript SDK docs](https://docs.siebly.com/hyperliquid/)).
 
 Mirror orders run in dry-run mode by default so you can watch how single or multi-wallet mirroring behaves before submitting any order. Add `--live` when you are ready to trade.
