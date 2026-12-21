@@ -55,7 +55,7 @@ Add `--live` (with `HYPERLIQUID_PRIVATE_KEY` and `HYPERLIQUID_ACCOUNT_ADDRESS`) 
 - **Partial fills merged**: partial fills of the same leader order are merged per wallet into one mirror order.
 - **Opens, closes and flips**: opening fills are mirrored proportionally. Closing fills close the same share of the follower position as the leader closed, as reduce-only orders. A fill that flips the leader position is split into a close and an open.
 - **Three sizing modes**: equity ratio (follower equity divided by leader equity), a multiplier of the leader fill size, or a fixed USD notional per opening order.
-- **Global risk guards**: maximum notional per trade, maximum position notional per coin, maximum account leverage, coin allowlist or denylist, and the 10 USD minimum order value.
+- **Global risk guards**: maximum notional per trade, maximum position notional per coin, maximum account leverage, per-coin allowlist and denylist (`--coins` / `--exclude-coins`), live mid max slippage guard (`--max-slippage-bps`), UTC daily loss circuit breaker (`--max-daily-loss-usd`), and the 10 USD minimum order value.
 - **Position sync and replay**: `--sync` aligns the follower with the combined target positions of all tracked leaders at start. `--replay <N>` runs the last N fills per wallet through the same mirroring logic in dry-run mode.
 - **Dry-run by default**: mirror orders are logged with each leader's tag, size, IOC limit price and notional. `--live` places IOC limit orders with `RestClient`.
 - **Follower status**: `status` shows the follower account's equity, positions and open orders.
@@ -75,6 +75,10 @@ Copy `.env.example` to `.env` and fill in the values you need. `leaders`, `inspe
 | --- | --- | --- |
 | `HYPERLIQUID_PRIVATE_KEY` | `mirror --live` | Private key of a dedicated Hyperliquid API Wallet (Agent Wallet). |
 | `HYPERLIQUID_ACCOUNT_ADDRESS` | `mirror`, `status` | Public address of the main account the API wallet trades for. This is the follower account. |
+| `COPY_COINS` | `mirror` | Optional comma separated coin allowlist (overridden by `--coins` or `--allow`). |
+| `EXCLUDE_COINS` | `mirror` | Optional comma separated coin denylist (overridden by `--exclude-coins` or `--deny`). |
+| `MAX_SLIPPAGE_BPS` | `mirror` | Optional maximum adverse move in basis points between the leader fill price and the live mid price (overridden by `--max-slippage-bps`). |
+| `MAX_DAILY_LOSS_USD` | `mirror` | Optional daily realised loss limit in USD that pauses new mirror entries until 00:00 UTC (overridden by `--max-daily-loss-usd`). |
 
 ### Multi-wallet config (`wallets.json`)
 
@@ -97,7 +101,7 @@ Pass `--config wallets.json` to monitor and mirror several public addresses in o
 ]
 ```
 
-Each entry accepts `address` (required public `0x...` address) and optional `label`, `sizing` (`equity`, `multiplier` or `fixed`), `multiplier`, `fixedUsd`, `allow` and `deny`. Global CLI risk guards (`--max-notional`, `--max-position`, `--max-leverage`, `--slippage-bps`) apply across all tracked wallets.
+Each entry accepts `address` (required public `0x...` address) and optional `label`, `sizing` (`equity`, `multiplier` or `fixed`), `multiplier`, `fixedUsd`, `allow` and `deny`. Global CLI risk guards (`--max-notional`, `--max-position`, `--max-leverage`, `--max-slippage-bps`, `--max-daily-loss-usd`, `--slippage-bps`) apply across all tracked wallets.
 
 ## Commands
 
@@ -108,8 +112,9 @@ hl-copy inspect --leader <0x...> [--fills <N>] [--json] [--testnet]
 hl-copy mirror  (--leader <0x...> | --leaders <0x...,0x...> | --config <wallets.json>)
                 [--sizing equity|multiplier|fixed] [--multiplier <X>] [--fixed-usd <USD>]
                 [--follower <0x...>] [--follower-equity <USD>] [--max-notional <USD>] [--max-position <USD>]
-                [--max-leverage <X>] [--allow <COINS>] [--deny <COINS>] [--slippage-bps <BPS>] [--sync]
-                [--replay <N>] [--duration <SECONDS>] [--live] [--testnet]
+                [--max-leverage <X>] [--coins <COINS>] [--exclude-coins <COINS>] [--allow <COINS>] [--deny <COINS>]
+                [--slippage-bps <BPS>] [--max-slippage-bps <BPS>] [--max-daily-loss-usd <USD>] [--sync]
+                [--replay <N>] [--duration <SECONDS>] [--dry-run | --live] [--testnet]
 hl-copy status  [--address <0x...>] [--json] [--testnet]
 ```
 
@@ -229,6 +234,25 @@ node dist/cli.js mirror --config wallets.json --follower 0xYourAccountAddress --
 
 Live mode needs `HYPERLIQUID_PRIVATE_KEY` and the follower account. Each mirror order is an IOC limit order priced from the leader fill price plus the slippage allowance (`--slippage-bps`, default 50). Closing orders are reduce-only. The bot tracks follower positions from the account state at start and from its own filled mirror orders.
 
+### Risk controls (v1.1.0)
+
+Three optional risk guards can be set via CLI flags or environment variables (CLI flags take precedence):
+
+- **Coin allowlist and denylist** (`--coins BTC,ETH` / `COPY_COINS`, `--exclude-coins MEME1,MEME2` / `EXCLUDE_COINS`): filter leader fills before mirroring so only chosen liquid perpetuals are followed. When both are set, the denylist takes precedence. Existing `--allow` and `--deny` flags remain supported.
+- **Max slippage guard** (`--max-slippage-bps <BPS>` / `MAX_SLIPPAGE_BPS`): subscribes to Hyperliquid's live `allMids` WebSocket feed and compares the current mid price against the leader's fill price before opening a mirror order. If the market has already moved more than `maxSlippageBps` against the follower (higher for buys, lower for sells), the entry is skipped. Favourable moves and reduce-only closes are never blocked.
+- **Daily loss circuit breaker** (`--max-daily-loss-usd <USD>` / `MAX_DAILY_LOSS_USD`): tracks cumulative realised PnL on mirrored closes for the current UTC day. Once daily realised losses reach or exceed the configured USD limit, new mirror entries are paused with a logged reason until 00:00 UTC. Reduce-only closes stay active so open follower positions can still exit when a leader closes.
+
+```bash
+# Example: mirror BTC and ETH only, skip entries with >25 bps adverse move, pause new entries at -100 USD daily loss
+node dist/cli.js mirror \
+  --leader 0xYourLeaderAddress \
+  --follower-equity 5000 \
+  --coins BTC,ETH \
+  --max-slippage-bps 25 \
+  --max-daily-loss-usd 100 \
+  --dry-run
+```
+
 ### status
 
 ```bash
@@ -260,7 +284,7 @@ npm run build       # compile to dist/
 npm test            # unit tests with node:test
 ```
 
-The unit tests cover leaderboard and vault discovery, multi-wallet JSON config parsing, per-wallet sizing overrides, fill classification, flip splitting, partial fill merging, the three sizing modes, the minimum order value, the notional, position and leverage guards, coin filters, reduce-only closes and CLI argument parsing.
+The unit tests cover leaderboard and vault discovery, multi-wallet JSON config parsing, per-wallet sizing overrides, fill classification, flip splitting, partial fill merging, the three sizing modes, the minimum order value, the notional, position and leverage guards, coin filters, the live max slippage guard, the UTC daily loss circuit breaker, reduce-only closes and CLI argument parsing.
 
 ## Resources
 

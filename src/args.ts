@@ -43,6 +43,8 @@ export interface MirrorOptions {
   allow?: string[];
   deny?: string[];
   slippageBps: number;
+  maxSlippageBps?: number;
+  maxDailyLossUsd?: number;
   sync: boolean;
   replay?: number;
   duration?: number;
@@ -73,8 +75,9 @@ export const USAGE = [
   '  hl-copy mirror  (--leader <0x...> | --leaders <0x...,0x...> | --config <wallets.json>)',
   '                  [--sizing equity|multiplier|fixed] [--multiplier <X>] [--fixed-usd <USD>]',
   '                  [--follower <0x...>] [--follower-equity <USD>] [--max-notional <USD>] [--max-position <USD>]',
-  '                  [--max-leverage <X>] [--allow <COINS>] [--deny <COINS>] [--slippage-bps <BPS>] [--sync]',
-  '                  [--replay <N>] [--duration <SECONDS>] [--live] [--testnet]',
+  '                  [--max-leverage <X>] [--coins <COINS>] [--exclude-coins <COINS>] [--allow <COINS>] [--deny <COINS>]',
+  '                  [--slippage-bps <BPS>] [--max-slippage-bps <BPS>] [--max-daily-loss-usd <USD>] [--sync]',
+  '                  [--replay <N>] [--duration <SECONDS>] [--dry-run | --live] [--testnet]',
   '  hl-copy status  [--address <0x...>] [--json] [--testnet]',
   '',
   'Commands:',
@@ -87,6 +90,10 @@ export const USAGE = [
   'Environment:',
   '  HYPERLIQUID_PRIVATE_KEY      API wallet private key, required with --live.',
   '  HYPERLIQUID_ACCOUNT_ADDRESS  Main account address the API wallet trades for.',
+  '  COPY_COINS                   Comma separated allowlist of coins (overridden by --coins / --allow).',
+  '  EXCLUDE_COINS                Comma separated denylist of coins (overridden by --exclude-coins / --deny).',
+  '  MAX_SLIPPAGE_BPS             Max adverse move from leader fill to live mid in bps (overridden by --max-slippage-bps).',
+  '  MAX_DAILY_LOSS_USD           Daily realised loss circuit breaker in USD, UTC reset (overridden by --max-daily-loss-usd).',
 ].join('\n');
 
 const OPTIONS = {
@@ -110,10 +117,15 @@ const OPTIONS = {
   'max-leverage': { type: 'string' },
   allow: { type: 'string' },
   deny: { type: 'string' },
+  coins: { type: 'string' },
+  'exclude-coins': { type: 'string' },
   'slippage-bps': { type: 'string' },
+  'max-slippage-bps': { type: 'string' },
+  'max-daily-loss-usd': { type: 'string' },
   sync: { type: 'boolean' },
   replay: { type: 'string' },
   duration: { type: 'string' },
+  'dry-run': { type: 'boolean' },
   live: { type: 'boolean' },
   testnet: { type: 'boolean' },
   json: { type: 'boolean' },
@@ -150,6 +162,11 @@ function nonNegativeNumber(value: string | boolean | undefined, flag: string): n
     throw new Error(flag + ' must be zero or a positive number, received "' + String(value) + '"');
   }
   return parsed;
+}
+
+function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const raw = env[name]?.trim();
+  return raw && raw.length > 0 ? raw : undefined;
 }
 
 export function parseAddress(value: string | boolean | undefined, flag: string): string {
@@ -210,7 +227,7 @@ function parseLeaderSort(value: string | boolean | undefined): LeaderSort {
   throw new Error('--sort must be pnl, roi, volume or account-value, received "' + String(value) + '"');
 }
 
-export function parseCliArgs(argv: string[]): ParsedArgs {
+export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.env): ParsedArgs {
   let parsed;
   try {
     parsed = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
@@ -282,6 +299,9 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   if (values.json) {
     throw new Error('--json is available for leaders, inspect and status');
   }
+  if (values.live && values['dry-run']) {
+    throw new Error('Use either --dry-run or --live, not both');
+  }
 
   const leaderSources = [
     values.leader !== undefined ? '--leader' : undefined,
@@ -331,15 +351,44 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
   if (sizing !== undefined && sizing !== 'fixed' && fixedUsd !== undefined) {
     throw new Error('--fixed-usd only applies with --sizing fixed');
   }
+  if (values.allow !== undefined && values.coins !== undefined) {
+    throw new Error('Use either --allow or --coins, not both');
+  }
+  if (values.deny !== undefined && values['exclude-coins'] !== undefined) {
+    throw new Error('Use either --deny or --exclude-coins, not both');
+  }
   if (values.allow !== undefined && values.deny !== undefined) {
     throw new Error('Use either --allow or --deny, not both');
   }
+
   const slippageBps = values['slippage-bps'] === undefined ? 50 : nonNegativeNumber(values['slippage-bps'], '--slippage-bps');
   if (slippageBps > 1000) {
     throw new Error('--slippage-bps must be 1000 or less');
   }
-  const allow = coinList(values.allow, '--allow');
-  const deny = coinList(values.deny, '--deny');
+
+  const envMaxSlippage = envValue(env, 'MAX_SLIPPAGE_BPS');
+  const maxSlippageRaw = values['max-slippage-bps'] ?? envMaxSlippage;
+  const maxSlippageFlag = values['max-slippage-bps'] !== undefined ? '--max-slippage-bps' : 'MAX_SLIPPAGE_BPS';
+  const maxSlippageBps =
+    maxSlippageRaw !== undefined ? nonNegativeNumber(maxSlippageRaw, maxSlippageFlag) : undefined;
+  if (maxSlippageBps !== undefined && maxSlippageBps > 10_000) {
+    throw new Error(maxSlippageFlag + ' must be 10000 or less');
+  }
+
+  const envMaxDailyLoss = envValue(env, 'MAX_DAILY_LOSS_USD');
+  const maxDailyLossRaw = values['max-daily-loss-usd'] ?? envMaxDailyLoss;
+  const maxDailyLossFlag = values['max-daily-loss-usd'] !== undefined ? '--max-daily-loss-usd' : 'MAX_DAILY_LOSS_USD';
+  const maxDailyLossUsd = positiveNumber(maxDailyLossRaw, maxDailyLossFlag);
+
+  const allowRaw = values.coins ?? values.allow ?? envValue(env, 'COPY_COINS');
+  const allowFlag = values.coins !== undefined ? '--coins' : values.allow !== undefined ? '--allow' : 'COPY_COINS';
+  const allow = coinList(allowRaw, allowFlag);
+
+  const denyRaw = values['exclude-coins'] ?? values.deny ?? envValue(env, 'EXCLUDE_COINS');
+  const denyFlag =
+    values['exclude-coins'] !== undefined ? '--exclude-coins' : values.deny !== undefined ? '--deny' : 'EXCLUDE_COINS';
+  const deny = coinList(denyRaw, denyFlag);
+
   const follower = values.follower !== undefined ? parseAddress(values.follower, '--follower') : undefined;
   const followerEquity = positiveNumber(values['follower-equity'], '--follower-equity');
   const maxNotionalUsd = positiveNumber(values['max-notional'], '--max-notional');
@@ -364,6 +413,8 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
     ...(allow !== undefined ? { allow } : {}),
     ...(deny !== undefined ? { deny } : {}),
     slippageBps,
+    ...(maxSlippageBps !== undefined ? { maxSlippageBps } : {}),
+    ...(maxDailyLossUsd !== undefined ? { maxDailyLossUsd } : {}),
     sync: values.sync === true,
     ...(replay !== undefined ? { replay } : {}),
     ...(duration !== undefined ? { duration } : {}),

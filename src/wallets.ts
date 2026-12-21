@@ -26,6 +26,7 @@ export interface GlobalMirrorDefaults {
   allow?: string[];
   deny?: string[];
   slippageBps: number;
+  maxSlippageBps?: number;
 }
 
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -242,5 +243,6 @@ export function resolveWalletMirrorConfig(
     ...(allow !== undefined ? { allow } : {}),
     ...(deny !== undefined ? { deny } : {}),
     slippageBps: defaults.slippageBps,
+    ...(defaults.maxSlippageBps !== undefined ? { maxSlippageBps: defaults.maxSlippageBps } : {}),
   };
 }

@@ -1,6 +1,6 @@
 {
   "name": "hyperliquid-copy-trading-bot",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Copy trade any public Hyperliquid 0x wallet, whale address, leaderboard trader or vault in TypeScript. No leader API key needed. Discover top wallets, track multiple addresses on userFills WebSockets with risk guards, dry-run by default, built with @siebly/hyperliquid-api.",
   "type": "module",
   "bin": {

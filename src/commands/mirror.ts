@@ -10,7 +10,7 @@ import {
   type PerpMarket,
 } from '../hyperliquid.js';
 import {
-  applyFill,
+  applyFillWithPnl,
   coinAllowed,
   equityRatio,
   planMirrorOrder,
@@ -21,6 +21,7 @@ import {
 import { toOrderWire } from '../mirror-order.js';
 import { describeOutcome, readOrderOutcomes } from '../orders.js';
 import { formatPrice, formatSize } from '../precision.js';
+import { DailyLossCircuitBreaker } from '../risk.js';
 import { formatPriceDisplay, formatTime, formatUsd, renderTable, type Column } from '../table.js';
 import {
   resolveWalletMirrorConfig,
@@ -53,6 +54,7 @@ interface Setup {
   leaders: LeaderContext[];
   leadersByAddress: Map<string, LeaderContext>;
   defaults: GlobalMirrorDefaults;
+  maxDailyLossUsd?: number;
   followerAddress?: string;
   markets: Map<string, PerpMarket>;
   state: FollowerState;
@@ -76,6 +78,20 @@ function positionsOf(summary: { assetPositions: Array<{ position: { coin: string
     }
   }
   return positions;
+}
+
+function entryPricesOf(summary: {
+  assetPositions: Array<{ position: { coin: string; szi: string; entryPx?: string | null } }>;
+}): Map<string, number> {
+  const entries = new Map<string, number>();
+  for (const item of summary.assetPositions) {
+    const size = Number(item.position.szi);
+    const entryPx = Number(item.position.entryPx);
+    if (size !== 0 && Number.isFinite(entryPx) && entryPx > 0) {
+      entries.set(item.position.coin, entryPx);
+    }
+  }
+  return entries;
 }
 
 function resolveFollower(options: MirrorOptions): string | undefined {
@@ -129,6 +145,7 @@ async function prepare(options: MirrorOptions, client: RestClient): Promise<Setu
     ...(options.allow !== undefined ? { allow: options.allow } : {}),
     ...(options.deny !== undefined ? { deny: options.deny } : {}),
     slippageBps: options.slippageBps,
+    ...(options.maxSlippageBps !== undefined ? { maxSlippageBps: options.maxSlippageBps } : {}),
   };
 
   const leaders: LeaderContext[] = [];
@@ -160,9 +177,14 @@ async function prepare(options: MirrorOptions, client: RestClient): Promise<Setu
     leaders,
     leadersByAddress,
     defaults,
+    ...(options.maxDailyLossUsd !== undefined ? { maxDailyLossUsd: options.maxDailyLossUsd } : {}),
     ...(followerAddress !== undefined ? { followerAddress } : {}),
     markets: marketMap,
-    state: { positions: followerSummary ? positionsOf(followerSummary) : new Map(), mids },
+    state: {
+      positions: followerSummary ? positionsOf(followerSummary) : new Map(),
+      mids,
+      entryPrices: followerSummary ? entryPricesOf(followerSummary) : new Map(),
+    },
   };
 }
 
@@ -181,13 +203,14 @@ function describeSizing(config: MirrorConfig): string {
 }
 
 function describeFilters(config: Pick<MirrorConfig, 'allow' | 'deny'>): string {
+  const parts: string[] = [];
   if (config.allow) {
-    return 'allow ' + config.allow.join(', ');
+    parts.push('allow ' + config.allow.join(', '));
   }
   if (config.deny) {
-    return 'deny ' + config.deny.join(', ');
+    parts.push('exclude ' + config.deny.join(', '));
   }
-  return 'all perps';
+  return parts.length > 0 ? parts.join('; ') : 'all perps';
 }
 
 function printSetup(options: MirrorOptions, setup: Setup): void {
@@ -214,7 +237,9 @@ function printSetup(options: MirrorOptions, setup: Setup): void {
     setup.defaults.maxPositionUsd !== undefined ? 'max ' + formatUsd(setup.defaults.maxPositionUsd) + ' USD per position' : undefined,
     setup.defaults.maxLeverage !== undefined ? 'max ' + setup.defaults.maxLeverage + 'x leverage' : undefined,
     !multi && setup.leaders[0]!.config.allow ? 'allow ' + setup.leaders[0]!.config.allow.join(', ') : undefined,
-    !multi && setup.leaders[0]!.config.deny ? 'deny ' + setup.leaders[0]!.config.deny.join(', ') : undefined,
+    !multi && setup.leaders[0]!.config.deny ? 'exclude ' + setup.leaders[0]!.config.deny.join(', ') : undefined,
+    setup.defaults.maxSlippageBps !== undefined ? 'max slippage guard ' + setup.defaults.maxSlippageBps + ' bps' : undefined,
+    setup.maxDailyLossUsd !== undefined ? 'max daily loss ' + formatUsd(setup.maxDailyLossUsd) + ' USD (UTC)' : undefined,
     'IOC slippage ' + setup.defaults.slippageBps + ' bps',
   ].filter((entry): entry is string => entry !== undefined);
   console.log('Guards: ' + guards.join('   '));
@@ -275,6 +300,7 @@ function printSetup(options: MirrorOptions, setup: Setup): void {
 
 class MirrorEngine {
   readonly stats: Stats = emptyStats();
+  readonly dailyLossBreaker: DailyLossCircuitBreaker;
   private readonly seen = new Set<string>();
   private pending: BufferedFill[] = [];
   private timer: NodeJS.Timeout | undefined;
@@ -283,7 +309,9 @@ class MirrorEngine {
     private readonly setup: Setup,
     private readonly live: boolean,
     private readonly client: RestClient,
-  ) {}
+  ) {
+    this.dailyLossBreaker = new DailyLossCircuitBreaker(setup.maxDailyLossUsd);
+  }
 
   markSeen(leader: LeaderContext, fill: UserFill): boolean {
     const id = leader.wallet.address + ':' + fill.tid + ':' + fill.oid;
@@ -367,8 +395,23 @@ class MirrorEngine {
     return this.setup.markets.get(coin);
   }
 
+  private recordFillPnl(realisedPnlUsd: number, nowMs: number, tag: string): void {
+    if (realisedPnlUsd === 0) {
+      return;
+    }
+    const result = this.dailyLossBreaker.recordRealisedPnl(realisedPnlUsd, nowMs);
+    if (result.trippedNow && this.setup.maxDailyLossUsd !== undefined) {
+      console.log(
+        '  ' + tag + 'circuit breaker tripped: daily realised PnL ' + result.realisedPnlUsd.toFixed(2) +
+          ' USD breached -' + this.setup.maxDailyLossUsd.toFixed(2) +
+          ' USD limit. New mirror entries paused until 00:00 UTC (reduce-only closes remain active).',
+      );
+    }
+  }
+
   private async onLeg(leg: FillLeg, config: MirrorConfig, leader?: LeaderContext): Promise<void> {
     const tag = leader ? '[' + leader.tag + '] ' : '';
+    const nowMs = leg.time > 0 ? leg.time : Date.now();
     const market = this.market(leg.coin);
     if (!market) {
       this.stats.skipped += 1;
@@ -380,6 +423,15 @@ class MirrorEngine {
             : ' is not a listed perpetual on this network'),
       );
       return;
+    }
+    if (leg.action === 'open') {
+      const breaker = this.dailyLossBreaker.canOpenNewEntry(nowMs);
+      if (!breaker.allowed) {
+        this.stats.skipped += 1;
+        if (leader) leader.stats.skipped += 1;
+        console.log('  ' + tag + 'skip open: ' + breaker.reason);
+        return;
+      }
     }
     const decision = planMirrorOrder(leg, config, this.setup.state);
     if (decision.kind === 'skip') {
@@ -414,10 +466,12 @@ class MirrorEngine {
       (order.reduceOnly ? ' reduce-only' : '') + ' (' + formatUsd(rounded.notionalUsd) + ' USD)';
 
     if (!this.live) {
-      applyFill(this.setup.state, rounded);
+      const simFillPrice = leg.price > 0 ? leg.price : (this.setup.state.mids.get(order.coin) ?? Number(price));
+      const { realisedPnlUsd } = applyFillWithPnl(this.setup.state, rounded, simFillPrice);
       this.stats.mirrored += 1;
       if (leader) leader.stats.mirrored += 1;
       console.log('  ' + tag + '[dry-run] mirror ' + text + '. ' + order.notes.join(', '));
+      this.recordFillPnl(realisedPnlUsd, nowMs, tag);
       return;
     }
 
@@ -428,10 +482,13 @@ class MirrorEngine {
       });
       const [outcome] = readOrderOutcomes(response, 1);
       if (outcome && outcome.status === 'filled') {
-        applyFill(this.setup.state, rounded, Number(outcome.filledSize ?? size));
+        const filledSize = Number(outcome.filledSize ?? size);
+        const execPrice = Number(outcome.averagePrice ?? price);
+        const { realisedPnlUsd } = applyFillWithPnl(this.setup.state, rounded, execPrice, filledSize);
         this.stats.mirrored += 1;
         if (leader) leader.stats.mirrored += 1;
         console.log('  ' + tag + 'mirror ' + text + ': ' + describeOutcome(outcome));
+        this.recordFillPnl(realisedPnlUsd, nowMs, tag);
       } else {
         this.stats.rejected += 1;
         if (leader) leader.stats.rejected += 1;
@@ -550,6 +607,13 @@ class MirrorEngine {
         );
       }
     }
+    if (this.setup.maxDailyLossUsd !== undefined) {
+      const snap = this.dailyLossBreaker.snapshot();
+      lines.push(
+        'Daily realised PnL (' + snap.dayKey + ' UTC): ' + formatUsd(snap.realisedPnlUsd) + ' USD' +
+          ' (limit -' + formatUsd(this.setup.maxDailyLossUsd) + ' USD, breaker ' + (snap.tripped ? 'TRIPPED' : 'armed') + ')',
+      );
+    }
     const positions = [...this.setup.state.positions.entries()];
     lines.push(
       'Follower positions at end: ' +
@@ -613,6 +677,15 @@ export async function runMirror(options: MirrorOptions): Promise<void> {
   const snapshotsSeen = new Set<string>();
   let synced = false;
   ws.on('message', (event) => {
+    if (event.channel === 'allMids') {
+      for (const [coin, rawPrice] of Object.entries(event.data.mids)) {
+        const mid = Number(rawPrice);
+        if (Number.isFinite(mid) && mid > 0) {
+          setup.state.mids.set(coin, mid);
+        }
+      }
+      return;
+    }
     if (event.channel !== 'userFills') {
       return;
     }
@@ -657,9 +730,10 @@ export async function runMirror(options: MirrorOptions): Promise<void> {
     console.error('WebSocket notice:', JSON.stringify(event.event ?? event));
   });
 
-  await Promise.all(
-    setup.leaders.map((leader) => ws.subscribe({ type: 'userFills', user: leader.wallet.address })),
-  );
+  await Promise.all([
+    ws.subscribe({ type: 'allMids' }),
+    ...setup.leaders.map((leader) => ws.subscribe({ type: 'userFills', user: leader.wallet.address })),
+  ]);
   console.log(
     'Watching ' + setup.leaders.length + ' public leader wallet' + (setup.leaders.length === 1 ? '' : 's') +
       ' on ' + networkName(options.testnet) + '. Press Ctrl+C to stop.\n',

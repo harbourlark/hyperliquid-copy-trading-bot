@@ -4,6 +4,7 @@
  * All functions here are pure so they can be covered by unit tests.
  */
 import type { FillLeg } from './fills.js';
+import { checkSlippageGuard } from './risk.js';
 
 export const MIN_ORDER_USD = 10;
 
@@ -29,6 +30,8 @@ export interface MirrorConfig {
   deny?: string[];
   /** Price offset for IOC limit orders, in basis points. */
   slippageBps: number;
+  /** Maximum adverse move between leader fill price and live mid price, in basis points. */
+  maxSlippageBps?: number;
 }
 
 export interface FollowerState {
@@ -36,6 +39,8 @@ export interface FollowerState {
   positions: Map<string, number>;
   /** Latest mid price per coin. */
   mids: Map<string, number>;
+  /** Optional average entry price per open follower position, used for realised PnL tracking. */
+  entryPrices?: Map<string, number>;
 }
 
 export interface MirrorOrder {
@@ -86,10 +91,11 @@ function skip(reason: string): MirrorDecision {
 /**
  * Plans the follower order for one leader fill leg.
  *
- * Opening legs are sized by equity ratio, multiplier or fixed USD notional,
- * then capped by the per-trade notional, per-coin position and account
- * leverage guards. Closing legs close the same share of the follower
- * position that the leader closed, as reduce-only orders.
+ * Opening legs are checked against the coin filters and optional live slippage
+ * guard, sized by equity ratio, multiplier or fixed USD notional, then capped
+ * by the per-trade notional, per-coin position and account leverage guards.
+ * Closing legs close the same share of the follower position that the leader
+ * closed, as reduce-only orders.
  */
 export function planMirrorOrder(leg: FillLeg, config: MirrorConfig, state: FollowerState): MirrorDecision {
   if (!coinAllowed(leg.coin, config)) {
@@ -135,6 +141,16 @@ export function planMirrorOrder(leg: FillLeg, config: MirrorConfig, state: Follo
         notes,
       },
     };
+  }
+
+  if (config.maxSlippageBps !== undefined && leg.price > 0) {
+    const liveMid = state.mids.get(leg.coin);
+    if (liveMid !== undefined && liveMid > 0) {
+      const check = checkSlippageGuard(leg.price, liveMid, leg.isBuy, config.maxSlippageBps);
+      if (!check.allowed) {
+        return skip(check.reason);
+      }
+    }
   }
 
   let size: number;
@@ -237,8 +253,49 @@ export function applyFill(
   }
   if (Math.abs(next) < 1e-12) {
     state.positions.delete(order.coin);
+    state.entryPrices?.delete(order.coin);
     return 0;
   }
   state.positions.set(order.coin, next);
   return next;
+}
+
+/**
+ * Applies a filled mirror order to the follower state, updates average entry
+ * prices and returns the realised PnL in USD for any closed size.
+ */
+export function applyFillWithPnl(
+  state: FollowerState,
+  order: Pick<MirrorOrder, 'coin' | 'isBuy' | 'size' | 'reduceOnly'>,
+  fillPrice: number,
+  filledSize = order.size,
+): { nextPosition: number; realisedPnlUsd: number } {
+  const current = state.positions.get(order.coin) ?? 0;
+  const entryPrices = state.entryPrices;
+  const existingEntry = entryPrices?.get(order.coin);
+  let realisedPnlUsd = 0;
+
+  const isReducing = current !== 0 && current > 0 !== order.isBuy;
+  if (isReducing && fillPrice > 0) {
+    const closedSize = Math.min(Math.abs(current), filledSize);
+    const entry = existingEntry !== undefined && existingEntry > 0 ? existingEntry : fillPrice;
+    realisedPnlUsd = current > 0 ? closedSize * (fillPrice - entry) : closedSize * (entry - fillPrice);
+  }
+
+  const nextPosition = applyFill(state, order, filledSize);
+
+  if (entryPrices && fillPrice > 0) {
+    if (nextPosition === 0) {
+      entryPrices.delete(order.coin);
+    } else if (current === 0 || Math.sign(current) !== Math.sign(nextPosition)) {
+      entryPrices.set(order.coin, fillPrice);
+    } else if (!isReducing) {
+      const prevAbs = Math.abs(current);
+      const nextAbs = Math.abs(nextPosition);
+      const prevEntry = existingEntry !== undefined && existingEntry > 0 ? existingEntry : fillPrice;
+      entryPrices.set(order.coin, (prevAbs * prevEntry + filledSize * fillPrice) / nextAbs);
+    }
+  }
+
+  return { nextPosition, realisedPnlUsd };
 }
