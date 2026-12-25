@@ -293,6 +293,7 @@ The unit tests cover leaderboard and vault discovery, multi-wallet JSON config p
 - [Siebly](https://siebly.com/)
 - [Siebly SDK overview](https://siebly.io/)
 - [Siebly blog](https://blog.siebly.io/)
+- Video walkthrough: [Hyperliquid Copy Trading Bot in TypeScript: SDK Tutorial](https://youtu.be/o0TxrzS1SGw)
 
 ## Licence
 
