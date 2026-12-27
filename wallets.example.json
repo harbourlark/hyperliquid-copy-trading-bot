@@ -1,9 +1,9 @@
 [
   {
-    "address": "0x85ecf584f25db6f146718b86d493e33c5af72052",
-    "label": "top-whale",
+    "address": "0x654086857e1fad6dcf05cf6695cce51ea3984268",
+    "label": "wallet-a",
     "multiplier": 0.5,
-    "allow": ["BTC", "ETH", "SOL"]
+    "allow": ["BTC", "ETH", "SOL", "HYPE"]
   },
   {
     "address": "0x010461c14e146ac35fe42271bdc1134ee31c703a",
