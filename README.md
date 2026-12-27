@@ -225,7 +225,7 @@ node dist/cli.js mirror --leader 0x81d96d76e102f628fc2a4ce149ddab2c7ceef04d --si
 ### mirror (live)
 
 ```bash
-# Mirror on testnet first
+# Check mirror order flow on Hyperliquid testnet first
 node dist/cli.js mirror --leader 0xYourLeaderAddress --follower 0xYourAccountAddress --sizing multiplier --multiplier 0.1 --max-notional 100 --testnet --live
 
 # Mirror multiple public wallets on mainnet with risk guards
@@ -273,7 +273,7 @@ node dist/cli.js status --json --testnet
 - Use a dedicated Hyperliquid API Wallet (Agent Wallet) for `HYPERLIQUID_PRIVATE_KEY`. API wallets can trade on behalf of your account and have no withdrawal permissions.
 - Never use your main wallet private key, and never commit `.env` or share private keys.
 - `mirror` is a dry-run by default. Review the dry-run output before adding `--live`.
-- Start on testnet with `--testnet` and small sizes before mirroring on mainnet.
+- Use `--testnet` to check that mirror orders are signed and submitted as expected without risking real money. Testnet uses free test funds and its own order books, so fills there differ from mainnet.
 - Copy trading follows other wallets' decisions. Set `--max-notional`, `--max-position` and `--max-leverage` to match the margin you want to commit.
 
 ## Development
