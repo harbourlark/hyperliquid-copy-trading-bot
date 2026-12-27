@@ -12,7 +12,18 @@ Mirror orders run in dry-run mode by default so you can watch how single or mult
 
 ### 1. Clone, install and discover active public wallets or vaults
 
-This project is not published on npm, so run it from a clone:
+From npm, with Node.js 20 or newer:
+
+```bash
+# Run without installing
+npx --yes hyperliquid-copy-trading-bot --help
+
+# Or install globally, which adds the hl-copy command
+npm install -g hyperliquid-copy-trading-bot
+hl-copy --help
+```
+
+Or from a clone of this repository:
 
 ```bash
 git clone https://github.com/harbourlark/hyperliquid-copy-trading-bot.git
@@ -67,7 +78,7 @@ Add `--live` (with `HYPERLIQUID_PRIVATE_KEY` and `HYPERLIQUID_ACCOUNT_ADDRESS`) 
 
 - Node.js 20 or newer
 
-Run commands with `node dist/cli.js`, or run `npm link` once to expose the `hl-copy` command globally. Because the package is not on npm, `npm install -g` from the registry will not work.
+Run commands with `node dist/cli.js`, or run `npm link` once to expose the `hl-copy` command globally. You can also install it from npm with `npm install -g hyperliquid-copy-trading-bot`.
 
 ## Configuration
 
