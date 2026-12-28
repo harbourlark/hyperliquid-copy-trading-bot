@@ -1,12 +1,15 @@
 import type { RestClient, UserFill } from '@siebly/hyperliquid-api';
 import type { MirrorOptions } from '../args.js';
 import { isSpotCoin, mergePartialFills, splitFill, type FillLeg } from '../fills.js';
+import { describeError } from '../errors.js';
 import {
   createRestClient,
   createWebsocketClient,
-  loadPerpMarkets,
+  loadAccountAcrossDexs,
+  loadMarketUniverse,
   networkName,
   requirePrivateKey,
+  type Hip3Dex,
   type PerpMarket,
 } from '../hyperliquid.js';
 import {
@@ -21,6 +24,7 @@ import {
 import { toOrderWire } from '../mirror-order.js';
 import { describeOutcome, readOrderOutcomes } from '../orders.js';
 import { formatPrice, formatSize } from '../precision.js';
+import { resolveCoinFilters } from '../symbols.js';
 import { DailyLossCircuitBreaker } from '../risk.js';
 import { formatPriceDisplay, formatTime, formatUsd, renderTable, type Column } from '../table.js';
 import {
@@ -57,6 +61,8 @@ interface Setup {
   maxDailyLossUsd?: number;
   followerAddress?: string;
   markets: Map<string, PerpMarket>;
+  hip3Dexs: Hip3Dex[];
+  marketCounts: { defaultCount: number; hip3Count: number };
   state: FollowerState;
 }
 
@@ -69,9 +75,11 @@ function emptyStats(): Stats {
   return { leaderFills: 0, mirrored: 0, skipped: 0, rejected: 0, spotSkipped: 0 };
 }
 
-function positionsOf(summary: { assetPositions: Array<{ position: { coin: string; szi: string } }> }): Map<string, number> {
+type PositionEntry = { position: { coin: string; szi: string; entryPx?: string | null } };
+
+function positionsOf(entries: PositionEntry[]): Map<string, number> {
   const positions = new Map<string, number>();
-  for (const entry of summary.assetPositions) {
+  for (const entry of entries) {
     const size = Number(entry.position.szi);
     if (size !== 0) {
       positions.set(entry.position.coin, size);
@@ -80,18 +88,16 @@ function positionsOf(summary: { assetPositions: Array<{ position: { coin: string
   return positions;
 }
 
-function entryPricesOf(summary: {
-  assetPositions: Array<{ position: { coin: string; szi: string; entryPx?: string | null } }>;
-}): Map<string, number> {
-  const entries = new Map<string, number>();
-  for (const item of summary.assetPositions) {
+function entryPricesOf(entries: PositionEntry[]): Map<string, number> {
+  const result = new Map<string, number>();
+  for (const item of entries) {
     const size = Number(item.position.szi);
     const entryPx = Number(item.position.entryPx);
     if (size !== 0 && Number.isFinite(entryPx) && entryPx > 0) {
-      entries.set(item.position.coin, entryPx);
+      result.set(item.position.coin, entryPx);
     }
   }
-  return entries;
+  return result;
 }
 
 function resolveFollower(options: MirrorOptions): string | undefined {
@@ -119,11 +125,28 @@ async function prepare(options: MirrorOptions, client: RestClient): Promise<Setu
     throw new Error('--live needs the follower account. Pass --follower 0x... or set HYPERLIQUID_ACCOUNT_ADDRESS.');
   }
 
-  const [markets, followerSummary, ...leaderSummaries] = await Promise.all([
-    loadPerpMarkets(client),
-    followerAddress ? client.getPerpAccountSummary({ user: followerAddress }) : Promise.resolve(undefined),
-    ...options.leaders.map((wallet) => client.getPerpAccountSummary({ user: wallet.address })),
+  const universe = await loadMarketUniverse(client);
+  const [followerAccount, ...leaderAccounts] = await Promise.all([
+    followerAddress ? loadAccountAcrossDexs(client, followerAddress, universe.hip3Dexs) : Promise.resolve(undefined),
+    ...options.leaders.map((wallet) => loadAccountAcrossDexs(client, wallet.address, universe.hip3Dexs)),
   ]);
+  const markets = universe.markets;
+  const followerSummary = followerAccount?.summary;
+
+  // Rewrite coin filters to canonical names, so KPEPE or XYZ:NVDA match kPEPE and xyz:NVDA fills.
+  const canonicalLeaders: WalletSpec[] = [];
+  for (const wallet of options.leaders) {
+    const label = 'Coin filter for ' + walletDisplay(wallet);
+    const allow = await resolveCoinFilters(client, wallet.allow, label);
+    const deny = await resolveCoinFilters(client, wallet.deny, label);
+    canonicalLeaders.push({
+      ...wallet,
+      ...(allow !== undefined ? { allow } : {}),
+      ...(deny !== undefined ? { deny } : {}),
+    });
+  }
+  const globalAllow = await resolveCoinFilters(client, options.allow, 'Coin filter');
+  const globalDeny = await resolveCoinFilters(client, options.deny, 'Coin filter');
 
   const followerEquity = followerSummary
     ? Number(followerSummary.marginSummary.accountValue)
@@ -142,24 +165,24 @@ async function prepare(options: MirrorOptions, client: RestClient): Promise<Setu
     ...(options.maxNotionalUsd !== undefined ? { maxNotionalUsd: options.maxNotionalUsd } : {}),
     ...(options.maxPositionUsd !== undefined ? { maxPositionUsd: options.maxPositionUsd } : {}),
     ...(options.maxLeverage !== undefined ? { maxLeverage: options.maxLeverage } : {}),
-    ...(options.allow !== undefined ? { allow: options.allow } : {}),
-    ...(options.deny !== undefined ? { deny: options.deny } : {}),
+    ...(globalAllow !== undefined ? { allow: globalAllow } : {}),
+    ...(globalDeny !== undefined ? { deny: globalDeny } : {}),
     slippageBps: options.slippageBps,
     ...(options.maxSlippageBps !== undefined ? { maxSlippageBps: options.maxSlippageBps } : {}),
   };
 
   const leaders: LeaderContext[] = [];
   const leadersByAddress = new Map<string, LeaderContext>();
-  for (let i = 0; i < options.leaders.length; i += 1) {
-    const wallet = options.leaders[i]!;
-    const summary = leaderSummaries[i]!;
-    const leaderEquity = Number(summary.marginSummary.accountValue);
+  for (let i = 0; i < canonicalLeaders.length; i += 1) {
+    const wallet = canonicalLeaders[i]!;
+    const account = leaderAccounts[i]!;
+    const leaderEquity = Number(account.summary.marginSummary.accountValue);
     const config = resolveWalletMirrorConfig(defaults, wallet, leaderEquity);
     const ctx: LeaderContext = {
       wallet,
       tag: walletTag(wallet),
       config,
-      leaderPositions: positionsOf(summary),
+      leaderPositions: positionsOf(account.positions),
       stats: emptyStats(),
     };
     leaders.push(ctx);
@@ -180,10 +203,12 @@ async function prepare(options: MirrorOptions, client: RestClient): Promise<Setu
     ...(options.maxDailyLossUsd !== undefined ? { maxDailyLossUsd: options.maxDailyLossUsd } : {}),
     ...(followerAddress !== undefined ? { followerAddress } : {}),
     markets: marketMap,
+    hip3Dexs: universe.hip3Dexs,
+    marketCounts: { defaultCount: universe.defaultCount, hip3Count: universe.hip3Count },
     state: {
-      positions: followerSummary ? positionsOf(followerSummary) : new Map(),
+      positions: followerAccount ? positionsOf(followerAccount.positions) : new Map(),
       mids,
-      entryPrices: followerSummary ? entryPricesOf(followerSummary) : new Map(),
+      entryPrices: followerAccount ? entryPricesOf(followerAccount.positions) : new Map(),
     },
   };
 }
@@ -229,6 +254,10 @@ function printSetup(options: MirrorOptions, setup: Setup): void {
       (setup.followerAddress ? '' : setup.defaults.followerEquity > 0 ? ', equity ' + formatUsd(setup.defaults.followerEquity) + ' USD' : ''),
   );
   console.log('Mode: ' + (options.live ? 'LIVE' : 'dry-run'));
+  console.log(
+    'Markets: ' + setup.marketCounts.defaultCount + ' default perpetuals and ' + setup.marketCounts.hip3Count +
+      ' HIP-3 perpetuals across ' + setup.hip3Dexs.length + ' builder DEXs',
+  );
   if (!multi) {
     console.log('Sizing: ' + describeSizing(setup.leaders[0]!.config));
   }
@@ -419,7 +448,7 @@ class MirrorEngine {
       console.log(
         '  ' + tag + 'skip: ' + leg.coin +
           (leg.coin.includes(':')
-            ? ' is a builder deployed perpetual, which this bot leaves out'
+            ? ' is not an active HIP-3 perpetual on this network (delisted or unknown builder market)'
             : ' is not a listed perpetual on this network'),
       );
       return;
@@ -497,7 +526,7 @@ class MirrorEngine {
     } catch (error) {
       this.stats.rejected += 1;
       if (leader) leader.stats.rejected += 1;
-      console.error('  ' + tag + 'mirror ' + text + ' failed: ' + (error instanceof Error ? error.message : String(error)));
+      console.error('  ' + tag + 'mirror ' + text + ' failed: ' + describeError(error));
     }
   }
 
@@ -670,7 +699,7 @@ export async function runMirror(options: MirrorOptions): Promise<void> {
   let queue: Promise<void> = Promise.resolve();
   const enqueue = (task: () => Promise<void>): void => {
     queue = queue.then(task).catch((error: unknown) => {
-      console.error('Mirror update failed:', error instanceof Error ? error.message : error);
+      console.error('Mirror update failed:', describeError(error));
     });
   };
 
@@ -732,6 +761,9 @@ export async function runMirror(options: MirrorOptions): Promise<void> {
 
   await Promise.all([
     ws.subscribe({ type: 'allMids' }),
+    // The default allMids feed leaves out HIP-3 mids, which the slippage guard and exposure checks need.
+    ...setup.hip3Dexs.map((dex) => ws.subscribe({ type: 'allMids', dex: dex.name })),
+
     ...setup.leaders.map((leader) => ws.subscribe({ type: 'userFills', user: leader.wallet.address })),
   ]);
   console.log(

@@ -64,14 +64,15 @@ Add `--live` (with `HYPERLIQUID_PRIVATE_KEY` and `HYPERLIQUID_ACCOUNT_ADDRESS`) 
 - **Copy any public on-chain address**: pass any Hyperliquid wallet, whale address, leaderboard trader or vault `0x...` address with no leader API key or opt-in.
 - **Built-in wallet discovery**: `leaders` queries Hyperliquid's public leaderboard and vaults feeds, filters by `--min-account-value`, sorts by PnL, ROI, volume or account value, and prints ready-to-run `inspect` and `mirror` commands.
 - **Multi-wallet mirroring**: watch a comma separated list with `--leaders` or a JSON watchlist with `--config wallets.json` (per-wallet labels, sizing and coin filters) on one `WebsocketClient` with shared global risk guards.
-- **Leader inspection**: `inspect` shows any public wallet's account equity, open perpetual positions and recent fills, as a table or as JSON.
+- **Leader inspection**: `inspect` shows any public wallet's account equity, open perpetual positions (including HIP-3 builder DEX positions) and recent fills, as a table or as JSON.
+- **HIP-3 builder markets**: `mirror`, `--sync`, `inspect` and `status` cover the default perpetual DEX and every HIP-3 builder DEX, so leader fills and positions such as `xyz:NVDA` are mirrored and shown. Coin filters are resolved with the SDK `resolveAsset()`, so `KPEPE` and `XYZ:NVDA` match `kPEPE` and `xyz:NVDA`, and spot symbols in a filter are rejected with a clear message.
 - **Partial fills merged**: partial fills of the same leader order are merged per wallet into one mirror order.
 - **Opens, closes and flips**: opening fills are mirrored proportionally. Closing fills close the same share of the follower position as the leader closed, as reduce-only orders. A fill that flips the leader position is split into a close and an open.
 - **Three sizing modes**: equity ratio (follower equity divided by leader equity), a multiplier of the leader fill size, or a fixed USD notional per opening order.
 - **Global risk guards**: maximum notional per trade, maximum position notional per coin, maximum account leverage, per-coin allowlist and denylist (`--coins` / `--exclude-coins`), live mid max slippage guard (`--max-slippage-bps`), UTC daily loss circuit breaker (`--max-daily-loss-usd`), and the 10 USD minimum order value.
 - **Position sync and replay**: `--sync` aligns the follower with the combined target positions of all tracked leaders at start. `--replay <N>` runs the last N fills per wallet through the same mirroring logic in dry-run mode.
 - **Dry-run by default**: mirror orders are logged with each leader's tag, size, IOC limit price and notional. `--live` places IOC limit orders with `RestClient`.
-- **Follower status**: `status` shows the follower account's equity, positions and open orders.
+- **Follower status**: `status` shows the follower account's equity, positions and open orders on the default perpetual DEX and every HIP-3 builder DEX.
 - **Mainnet and testnet**: add `--testnet` to any command.
 
 ## Requirements
@@ -234,7 +235,7 @@ Time                     Coin  Direction     Size     Price  Notional (USD)  Clo
 node dist/cli.js mirror --leaders 0x654086857e1fad6dcf05cf6695cce51ea3984268,0x3d21e3d9af7ca1d76305c9eb2fb510b7af920659 --sizing fixed --fixed-usd 100 --max-notional 250 --coins BTC,ETH,HYPE --duration 75
 ```
 
-Output captured from the live mainnet `userFills` streams of two public wallets on 27 Dec 2026, with no key and no orders submitted:
+Output captured from the live mainnet `userFills` streams of two public wallets on 27 Dec 2026, with no key and no orders submitted. These captures were recorded before HIP-3 builder markets were mirrored, so they show `xyz:NVDA` fills skipped; current versions mirror them (see HIP-3 builder markets and symbol resolution).
 
 ```text
 Leaders (2 public wallets on mainnet)
@@ -308,7 +309,7 @@ The snapshot sent when each wallet subscription starts lists earlier fills. The 
 node dist/cli.js mirror --leader 0x654086857e1fad6dcf05cf6695cce51ea3984268 --follower-equity 10000 --max-notional 250 --max-position 1000 --replay 30
 ```
 
-`--replay` reads each leader's recent fills over REST, so a dry-run shows results without waiting for new trades. Output from mainnet on 27 Dec 2026:
+`--replay` reads each leader's recent fills over REST, so a dry-run shows results without waiting for new trades. Output from mainnet on 27 Dec 2026, before HIP-3 builder markets were mirrored:
 
 ```text
 Leader 0x654086857e1fad6dcf05cf6695cce51ea3984268 (mainnet)
@@ -358,9 +359,9 @@ Follower positions at end: HYPE -1.26, BTC 0.00859, ETH 0.2004
 Dry-run: no orders were submitted. Add --live to place mirror orders.
 ```
 
-The log shows the equity ratio applied to each opening fill, one order capped at `--max-notional`, a builder deployed perpetual (`xyz:NVDA`) skipped, and small partial closes skipped because the follower's share was below the 10 USD minimum order value.
+The log shows the equity ratio applied to each opening fill, one order capped at `--max-notional`, a builder deployed perpetual (`xyz:NVDA`) skipped by that earlier version, and small partial closes skipped because the follower's share was below the 10 USD minimum order value.
 
-`--replay` also works with `--leaders` and `--config`, merging recent fills chronologically across all configured wallets:
+`--replay` also works with `--leaders` and `--config`, merging recent fills chronologically across all configured wallets. The captures below are from 27 Dec 2026, before HIP-3 builder markets were mirrored:
 
 ```bash
 node dist/cli.js mirror --config wallets.example.json --max-notional 250 --max-position 1000 --replay 20
@@ -526,20 +527,160 @@ node dist/cli.js status --address 0xYourAccountAddress
 node dist/cli.js status --json --testnet
 ```
 
+## HIP-3 builder markets and symbol resolution
+
+Leader wallets often trade HIP-3 builder deployed perpetuals, whose coin names carry the DEX prefix, for example `xyz:NVDA`. The bot loads those markets with `getPerpDexs()` and `getPerpAssetContexts({ dex })`, reads leader and follower positions on each HIP-3 DEX, and subscribes to each HIP-3 DEX's `allMids` feed so the live slippage guard and the leverage guard see current HIP-3 mids. Mirror orders keep the canonical HIP-3 coin name, which `@siebly/hyperliquid-api` resolves to the HIP-3 asset id when the order is signed.
+
+Coin filters (`--coins`, `--exclude-coins`, and `allow` or `deny` in `wallets.json`) are resolved with `RestClient.resolveAsset()`, which folds letter case and returns the canonical coin name.
+
+```bash
+npx tsx examples/hip3-copy-symbols.ts
+```
+
+Output from public mainnet data on 28 Dec 2026:
+
+```text
+Symbol resolution through resolveAsset()
+  BTC        -> BTC        (perp, asset id 0)  coin filter -> BTC
+  KPEPE      -> kPEPE      (perp, asset id 15)  coin filter -> kPEPE
+  kpepe      -> kPEPE      (perp, asset id 15)  coin filter -> kPEPE
+  XYZ:NVDA   -> xyz:NVDA   (hip3, asset id 110002)  coin filter -> xyz:NVDA
+  xyz:TSLA   -> xyz:TSLA   (hip3, asset id 110001)  coin filter -> xyz:TSLA
+  HYPE/USDC  -> @107       (spot, asset id 10107)  Coin filter: "HYPE/USDC" is the spot market @107. This bot mirrors perpetual fills only, so spot markets cannot be used in a coin filter.
+  PURR/USDC  -> PURR/USDC  (spot, asset id 10000)  Coin filter: "PURR/USDC" is the spot market PURR/USDC. This bot mirrors perpetual fills only, so spot markets cannot be used in a coin filter.
+  @107       -> @107       (spot, asset id 10107)  Coin filter: "@107" is the spot market @107. This bot mirrors perpetual fills only, so spot markets cannot be used in a coin filter.
+  NOPE       -> Unknown Hyperliquid symbol "NOPE". Use a perpetual such as BTC or kPEPE, or a HIP-3 market such as xyz:TSLA.
+
+Active perpetual markets: 177 on the default DEX, 214 HIP-3 across 10 builder DEXs
+  xyz    147 active, collateral token 0
+  para   34 active, collateral token 0
+  mkts   1 active, collateral token 0
+  io     32 active, collateral token 0
+
+Leader 0x654086857e1fad6dcf05cf6695cce51ea3984268 open perpetual positions (4 on HIP-3 DEXs)
+  BTC            size      -0.1535  value    7538.39 USD  default DEX
+  ETH            size      -0.1324  value     208.45 USD  default DEX
+  HYPE           size        18.73  value    1301.08 USD  default DEX
+  xyz:NVDA       size       52.291  value    7431.60 USD  HIP-3 xyz
+  xyz:SKHX       size        1.897  value    1649.78 USD  HIP-3 xyz
+  xyz:BRENTOIL   size          1.8  value     157.24 USD  HIP-3 xyz
+  xyz:ANT        size        -7.24  value    1128.21 USD  HIP-3 xyz
+```
+
+`inspect` lists HIP-3 positions next to default perpetuals (mainnet, 28 Dec 2026):
+
+```text
+Leader 0x654086857e1fad6dcf05cf6695cce51ea3984268 (mainnet)
+Account value 43,042.06 USD   Position notional 3,383.23 USD   Margin used 338.32 USD   Withdrawable 42,583.29 USD
+
+Open perpetual positions (7, including 4 on HIP-3 builder DEXs)
+Coin          Side      Size     Entry  Value (USD)  Leverage   Unrealised PnL
+------------  -----  -------  --------  -----------  ---------  --------------
+xyz:NVDA      long    66.286   142.121     9,421.23  10x cross            0.56
+HYPE          long     25.89   69.4698     1,798.91  10x cross            0.34
+xyz:SKHX      long     1.897   870.205     1,649.90  10x cross           -0.88
+BTC           long   0.02801  49,130.7     1,375.83  10x cross           -0.32
+xyz:ANT       short     7.24  155.7132     1,128.35  10x cross           -0.99
+ETH           short   0.1324  1,576.21       208.48  10x cross            0.21
+xyz:BRENTOIL  long       1.8   87.4996       157.23  20x cross           -0.27
+
+Recent fills (6 of 2000 returned)
+Time                     Coin             Direction      Size     Price  Notional (USD)  Closed PnL
+-----------------------  ---------------  ----------  -------  --------  --------------  ----------
+2026-12-28 00:10:14 UTC  BTC              Close Long  0.00439  49,120.0          215.64       -0.05
+2026-12-28 00:10:13 UTC  BTC              Close Long  0.00061  49,120.0           29.96       -0.01
+2026-12-28 00:10:13 UTC  xyz:ANT (HIP-3)  Open Short     5.92     155.7          921.74        0.00
+2026-12-28 00:10:13 UTC  xyz:ANT (HIP-3)  Open Short     0.08     155.7           12.46        0.00
+2026-12-28 00:10:08 UTC  BTC              Close Long    0.005  49,122.0          245.61       -0.04
+2026-12-28 00:10:08 UTC  xyz:ANT (HIP-3)  Open Short     0.08    155.74           12.46        0.00
+```
+
+Dry-run replay with a coin filter that mixes default perpetuals and HIP-3 markets. `XYZ:NVDA` and `xyz:skhx` are resolved to `xyz:NVDA` and `xyz:SKHX`:
+
+```bash
+node dist/cli.js mirror --leader 0x654086857e1fad6dcf05cf6695cce51ea3984268 --replay 30 --sizing fixed --fixed-usd 100 --max-notional 250 --coins BTC,ETH,XYZ:NVDA,xyz:skhx
+```
+
+```text
+Leader 0x654086857e1fad6dcf05cf6695cce51ea3984268 (mainnet)
+Follower none, simulated from a flat start
+Mode: dry-run
+Markets: 177 default perpetuals and 214 HIP-3 perpetuals across 10 builder DEXs
+Sizing: fixed 100.00 USD per opening order
+Guards: max 250.00 USD per trade   allow BTC, ETH, xyz:NVDA, xyz:SKHX   IOC slippage 50 bps
+
+Leader and follower positions at start
+Coin          Leader size  Follower size
+------------  -----------  -------------
+BTC               -0.1585              0
+ETH               -0.1324              0
+HYPE                18.73              0
+xyz:ANT             -7.24              0
+xyz:BRENTOIL          1.8              0
+xyz:NVDA           52.291              0
+xyz:SKHX            1.897              0
+
+Replaying 30 recent fills across 1 leader wallet in dry-run mode.
+
+[00:10:01.047] [0x6540...4268] Close Long: sell 0.00038 BTC at 49,147.0 (18.68 USD) [replay]
+  [0x6540...4268] skip close: follower holds no BTC position to reduce
+[00:10:03.484] [0x6540...4268] Open Long: buy 7.5 HYPE at 69.507 (521.30 USD) [replay]
+  [0x6540...4268] skip open: HYPE is filtered out by the coin allowlist or denylist
+[00:10:07.465] [0x6540...4268] Close Long: sell 0.00619 BTC at 49,151.0 (304.24 USD) [replay]
+  [0x6540...4268] skip close: follower holds no BTC position to reduce
+[00:10:07.465] [0x6540...4268] Close Long: sell 0.005 BTC at 49,151.0 (245.76 USD) [replay]
+  [0x6540...4268] skip close: follower holds no BTC position to reduce
+[00:10:08.124] [0x6540...4268] Open Long: buy 1.07 xyz:NVDA at 142.12 (152.07 USD) [replay]
+  [0x6540...4268] [dry-run] mirror buy 0.703 xyz:NVDA IOC at 142.84 (99.91 USD). fixed 100 USD
+[00:10:08.458] [0x6540...4268] Open Short: sell 0.08 xyz:ANT at 155.74 (12.46 USD) [replay]
+  [0x6540...4268] skip open: xyz:ANT is filtered out by the coin allowlist or denylist
+[00:10:08.724] [0x6540...4268] Close Long: sell 0.005 BTC at 49,122.0 (245.61 USD) [replay]
+  [0x6540...4268] skip close: follower holds no BTC position to reduce
+[00:10:13.013] [0x6540...4268] Open Short: sell 6 xyz:ANT at 155.7 (934.20 USD) [replay]
+  [0x6540...4268] skip open: xyz:ANT is filtered out by the coin allowlist or denylist
+[00:10:13.826] [0x6540...4268] Close Long: sell 0.005 BTC at 49,120 (245.60 USD) [replay]
+  [0x6540...4268] skip close: follower holds no BTC position to reduce
+[00:10:14.936] [0x6540...4268] Close Long: sell 3.515 xyz:NVDA at 142.16 (499.69 USD) [replay]
+  [0x6540...4268] skip close: partial close of 5.30 USD is below the 10 USD minimum order value
+[00:10:15.343] [0x6540...4268] Close Long: sell 0.00049 BTC at 49,117.0 (24.07 USD) [replay]
+  [0x6540...4268] skip close: follower holds no BTC position to reduce
+[00:10:16.049] [0x6540...4268] Close Long: sell 0.005 BTC at 49,114 (245.57 USD) [replay]
+  [0x6540...4268] skip close: follower holds no BTC position to reduce
+[00:10:16.292] [0x6540...4268] Long > Short: sell 0.02764 BTC at 49,114.0 (1,357.51 USD) [replay]
+  [0x6540...4268] skip close: follower holds no BTC position to reduce
+  [0x6540...4268] [dry-run] mirror sell 0.00203 BTC IOC at 48,868 (99.70 USD). fixed 100 USD
+[00:10:16.453] [0x6540...4268] Open Short: sell 0.07941 BTC at 49,114 (3,900.14 USD) [replay]
+  [0x6540...4268] [dry-run] mirror sell 0.00203 BTC IOC at 48,868 (99.70 USD). fixed 100 USD
+[00:10:17.759] [0x6540...4268] Close Long: sell 10.48 xyz:NVDA at 142.14 (1,489.63 USD) [replay]
+  [0x6540...4268] [dry-run] mirror sell 0.117 xyz:NVDA IOC at 141.42 reduce-only (16.63 USD). closes 16.7% of the follower position
+[00:10:18.079] [0x6540...4268] Close Long: sell 0.17 HYPE at 69.482 (11.81 USD) [replay]
+  [0x6540...4268] skip close: HYPE is filtered out by the coin allowlist or denylist
+[00:10:20.987] [0x6540...4268] Open Short: sell 0.06897 BTC at 49,108.0 (3,386.98 USD) [replay]
+  [0x6540...4268] [dry-run] mirror sell 0.00203 BTC IOC at 48,862 (99.69 USD). fixed 100 USD
+[00:10:20.987] [0x6540...4268] Open Short: sell 0.005 BTC at 49,108.0 (245.54 USD) [replay]
+  [0x6540...4268] [dry-run] mirror sell 0.00203 BTC IOC at 48,862 (99.69 USD). fixed 100 USD
+[00:10:21.922] [0x6540...4268] Close Long: sell 6.99 HYPE at 69.466 (485.57 USD) [replay]
+  [0x6540...4268] skip close: HYPE is filtered out by the coin allowlist or denylist
+
+Summary (dry-run, 1 leader wallet): 19 leader perpetual fills, 6 mirror orders simulated, 14 skipped, 0 rejected.
+Follower positions at end: xyz:NVDA 0.586, BTC -0.00812
+Dry-run: no orders were submitted. Add --live to place mirror orders.
+```
+
 ## How mirroring works
 
 ### Data sources
 
-- **Live mode** uses WebSockets, with no polling. The bot subscribes to one `userFills` stream per leader wallet and to `allMids` for current mid prices, all on a single `WebsocketClient`. New leader fills are buffered for 400 ms so partial fills of the same order can be merged, then processed one at a time in fill time order.
+- **Live mode** uses WebSockets, with no polling. The bot subscribes to one `userFills` stream per leader wallet and to `allMids` for current mid prices, all on a single `WebsocketClient`. The default `allMids` feed leaves out HIP-3 mids, so the bot also subscribes to `allMids` for each HIP-3 DEX. New leader fills are buffered for 400 ms so partial fills of the same order can be merged, then processed one at a time in fill time order.
 - **Replay mode** (`--replay`) reads each leader's recent fills once with `RestClient.getUserFills`.
-- **Startup** reads perpetual market metadata, each leader's account summary and, when a follower address is known, the follower's account summary through `RestClient`.
+- **Startup** reads perpetual market metadata for the default DEX and every HIP-3 builder DEX (`getPerpDexs` and `getPerpAssetContexts`), each leader's account summary on every DEX and, when a follower address is known, the follower's account summary on every DEX through `RestClient`. Coin filters are resolved to canonical coin names with `RestClient.resolveAsset`.
 - **Discovery** (`leaders`) reads Hyperliquid's public stats feeds for the leaderboard and vaults.
 
 ### Which fills are copied
 
 1. Each leader fill is classified from its `startPosition`, side and size as an open, a close or a flip.
 2. Partial fills of the same leader order (same order id, coin, side and direction) are merged per wallet, keeping the earliest start position and a size weighted average price.
-3. Spot fills are ignored. Coins on builder deployed perpetual markets (names containing `:`) and delisted perpetuals are skipped, because the bot mirrors the default perpetual markets.
+3. Spot fills are ignored. Perpetual fills on the default DEX and on HIP-3 builder DEXs (names such as `xyz:NVDA`) are mirrored. Delisted perpetuals are skipped.
 4. Opening legs are sized by equity ratio, multiplier or fixed USD notional (using per-wallet overrides when configured), then capped by the global per trade, per position and leverage guards. Orders below 10 USD are skipped.
 5. Closing legs close the same share of the follower position that the leader closed, as reduce-only orders. A partial close below 10 USD is skipped, and a full close is sent even when it is small. A close is skipped when the follower holds no position in that coin or holds the opposite side.
 6. A flip is processed as a full close followed by an open in the new direction.
@@ -582,13 +723,19 @@ Mirror orders are IOC limit orders. Sizes are rounded down to the market's `szDe
 
 **Orders are skipped as below the 10 USD minimum order value**. Hyperliquid rejects orders under 10 USD. Raise the multiplier, `--fixed-usd` or the follower equity, or accept that small leader fills are skipped.
 
-**`skip: <coin> is a builder deployed perpetual, which this bot leaves out`**. Markets deployed by third parties use names such as `xyz:NVDA` and are outside the default perpetual markets this bot mirrors.
+**`skip: <coin> is not an active HIP-3 perpetual on this network (delisted or unknown builder market)`**. The builder market is delisted or not listed on this network, so there is no market to mirror it on.
+
+**`Coin filter: "PURR/USDC" is the spot market PURR/USDC`**. Coin filters accept perpetuals and HIP-3 markets only, because spot fills are not mirrored. Use names such as `BTC`, `kPEPE` or `xyz:NVDA`.
+
+**`Coin filter: Unknown Hyperliquid symbol "..."`**. The coin filter names a market that does not exist. Check the spelling, for example `kPEPE` or `xyz:TSLA`.
 
 **A live mirror order shows `rejected`**. The exchange response is printed next to the order, for example when an IOC order could not fill within the slippage allowance or margin was insufficient. The bot logs it and continues with the next fill.
 
 **Does the bot need the leader's permission?** No. Leader positions and fills are public on Hyperliquid, and the leader address is only read.
 
 **Can I mirror spot trades?** No. Spot fills are counted in the summary as ignored.
+
+**Can I mirror HIP-3 builder markets?** Yes. Fills and positions on HIP-3 builder DEXs, such as `xyz:NVDA` or `xyz:TSLA`, are mirrored with the same sizing and guards as default perpetuals. Equity sizing and the leverage guard use the default perpetual account value. Use `--coins xyz:NVDA` or `--exclude-coins xyz:NVDA` to filter builder markets.
 
 ## Security
 
@@ -602,9 +749,10 @@ Mirror orders are IOC limit orders. Sizes are rounded down to the market's `szDe
 ## Development
 
 ```bash
-npm run typecheck   # strict TypeScript checks
-npm run build       # compile to dist/
-npm test            # unit tests with node:test
+npm run typecheck           # strict TypeScript checks
+npm run typecheck:examples  # strict checks for examples/
+npm run build               # compile to dist/
+npm test                    # unit tests with node:test
 ```
 
 The unit tests cover leaderboard and vault discovery, multi-wallet JSON config parsing, per-wallet sizing overrides, fill classification, flip splitting, partial fill merging, the three sizing modes, the minimum order value, the notional, position and leverage guards, coin filters, the live max slippage guard, the UTC daily loss circuit breaker, reduce-only closes and CLI argument parsing.

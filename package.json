@@ -18,7 +18,8 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run clean && tsc -p tsconfig.json && node --test \"dist/test/*.test.js\"",
     "start": "node dist/cli.js",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "typecheck:examples": "tsc -p tsconfig.examples.json --noEmit"
   },
   "keywords": [
     "hyperliquid",

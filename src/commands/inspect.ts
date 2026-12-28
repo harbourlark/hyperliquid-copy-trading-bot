@@ -1,6 +1,6 @@
 import type { InspectOptions } from '../args.js';
 import { isSpotCoin } from '../fills.js';
-import { createRestClient, networkName } from '../hyperliquid.js';
+import { createRestClient, loadAccountAcrossDexs, loadMarketUniverse, networkName } from '../hyperliquid.js';
 import { formatPriceDisplay, formatUsd, renderTable, type Column } from '../table.js';
 
 function timeLabel(ms: number): string {
@@ -10,13 +10,16 @@ function timeLabel(ms: number): string {
 export async function runInspect(options: InspectOptions): Promise<void> {
   const client = createRestClient(options.testnet, false);
   const user = options.leader;
-  const [summary, fills] = await Promise.all([
-    client.getPerpAccountSummary({ user }),
+  const universe = await loadMarketUniverse(client);
+  const [account, fills] = await Promise.all([
+    loadAccountAcrossDexs(client, user, universe.hip3Dexs),
     client.getUserFills({ user }),
   ]);
+  const summary = account.summary;
 
-  const positions = summary.assetPositions
+  const positions = account.positions
     .map((entry) => entry.position)
+    .filter((position) => Number(position.szi) !== 0)
     .sort((a, b) => Number(b.positionValue) - Number(a.positionValue));
   const recent = [...fills].sort((a, b) => b.time - a.time).slice(0, options.fills);
 
@@ -29,6 +32,7 @@ export async function runInspect(options: InspectOptions): Promise<void> {
           marginSummary: summary.marginSummary,
           withdrawable: summary.withdrawable,
           positions,
+          hip3Positions: account.hip3PositionCount,
           recentFills: recent,
         },
         null,
@@ -46,7 +50,10 @@ export async function runInspect(options: InspectOptions): Promise<void> {
       formatUsd(Number(summary.withdrawable)) + ' USD\n',
   );
 
-  console.log('Open perpetual positions (' + positions.length + ')');
+  console.log(
+    'Open perpetual positions (' + positions.length +
+      (account.hip3PositionCount ? ', including ' + account.hip3PositionCount + ' on HIP-3 builder DEXs' : '') + ')',
+  );
   if (positions.length === 0) {
     console.log('  none');
   } else {
@@ -93,7 +100,7 @@ export async function runInspect(options: InspectOptions): Promise<void> {
         columns,
         recent.map((fill) => [
           timeLabel(fill.time),
-          fill.coin + (isSpotCoin(fill.coin) ? ' (spot)' : fill.coin.includes(':') ? ' (builder)' : ''),
+          fill.coin + (isSpotCoin(fill.coin) ? ' (spot)' : fill.coin.includes(':') ? ' (HIP-3)' : ''),
           fill.dir,
           fill.sz,
           formatPriceDisplay(fill.px),

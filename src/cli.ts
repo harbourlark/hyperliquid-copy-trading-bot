@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { USAGE, parseCliArgs } from './args.js';
+import { describeError } from './errors.js';
 import { runInspect } from './commands/inspect.js';
 import { runLeaders } from './commands/leaders.js';
 import { runMirror } from './commands/mirror.js';
@@ -29,6 +30,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  console.error('Error: ' + (error instanceof Error ? error.message : String(error)));
+  console.error('Error: ' + describeError(error));
   process.exitCode = 1;
 });
